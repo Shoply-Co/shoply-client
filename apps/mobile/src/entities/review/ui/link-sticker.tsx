@@ -12,9 +12,12 @@ import Svg, { Circle, G, Path, Polygon, Rect, Text as SvgText } from "react-nati
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import {
   getStickerArtworkGeometry,
+  isShoplyStickerArtworkVariant,
   type StickerArtworkVariant
 } from "../model/sticker-artwork";
+import { artworkLabelMetrics } from "../lib/sticker-label";
 import { ReviewLinkSticker } from "../model/types";
+import { ShoplyStickerArtwork } from "./shoply-sticker-artwork";
 
 interface LinkStickerProps {
   sticker: ReviewLinkSticker;
@@ -79,16 +82,14 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
           ? ShoppingBag
           : ExternalLink;
   const isAssetImage = sticker.type === "uploaded_image" && Boolean(sticker.assetUrl);
-  const stickerWidthRatio = Math.max(sticker.widthRatio, 0.12);
-  const stickerHeightRatio = Math.max(
-    sticker.heightRatio,
-    isArtwork ? 0.074 : isEmoji ? 0.07 : 0.06
-  );
+  const stickerWidthRatio = clampedStickerRatio(sticker.widthRatio);
+  const stickerHeightRatio = clampedStickerRatio(sticker.heightRatio);
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`${sticker.merchantName} 상품 링크 열기`}
+      hitSlop={10}
       onPress={press}
       style={[
         styles.buttonSticker,
@@ -97,7 +98,6 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
           top: stickerOriginPercent(sticker.yRatio, stickerHeightRatio),
           width: `${stickerWidthRatio * 100}%`,
           height: `${stickerHeightRatio * 100}%`,
-          minHeight: isArtwork ? 52 : isEmoji ? 44 : 42,
           backgroundColor:
             isArtwork || isEmoji || isAssetImage
               ? "transparent"
@@ -176,13 +176,15 @@ function stickerOriginPercent(centerRatio: number, sizeRatio: number): `${number
   return `${Math.min(max, Math.max(0, centerRatio - sizeRatio / 2)) * 100}%`;
 }
 
-function StickerArtwork({
-  variant,
-  label
-}: {
-  variant: StickerArtworkVariant;
-  label: string;
-}) {
+function clampedStickerRatio(value: number) {
+  return Math.min(1, Math.max(0.04, value));
+}
+
+function StickerArtwork({ variant, label }: { variant: StickerArtworkVariant; label: string }) {
+  if (isShoplyStickerArtworkVariant(variant)) {
+    return <ShoplyStickerArtwork variant={variant} label={label} />;
+  }
+
   const geometry = getStickerArtworkGeometry(variant);
   const textColor = variant === "chrome" ? "#080B12" : "#FFFFFF";
   const labelBackground =
@@ -190,12 +192,7 @@ function StickerArtwork({
 
   return (
     <View style={styles.artStickerContent}>
-      <Svg
-        width="100%"
-        height="100%"
-        viewBox={geometry.viewBox}
-        style={StyleSheet.absoluteFill}
-      >
+      <Svg width="100%" height="100%" viewBox={geometry.viewBox} style={StyleSheet.absoluteFill}>
         {variant === "spark" ? (
           <Polygon
             points="70,5 82,31 111,25 91,47 109,73 78,61 55,84 56,54 27,40 57,34"
@@ -319,40 +316,6 @@ function SvgArtworkLabel({
   );
 }
 
-function artworkLabelMetrics(label: string, baseFontSize: number, maxWidth: number) {
-  const rawText = label.trim() || "LINK";
-  const minWidth = 34;
-  const horizontalPadding = 16;
-  const minFontSize = 9;
-  const text = fitArtworkLabel(rawText, (maxWidth - horizontalPadding) / minFontSize);
-  const units = Math.max(1, textWidthUnits(text));
-  const maxTextWidth = maxWidth - horizontalPadding;
-  const fontSize = Math.max(minFontSize, Math.min(baseFontSize, maxTextWidth / units));
-  const width = Math.min(maxWidth, Math.max(minWidth, units * fontSize + horizontalPadding));
-
-  return { text, width, fontSize };
-}
-
-function fitArtworkLabel(text: string, maxUnits: number) {
-  if (textWidthUnits(text) <= maxUnits) return text;
-
-  const suffix = "...";
-  let next = "";
-  for (const character of Array.from(text)) {
-    if (textWidthUnits(`${next}${character}${suffix}`) > maxUnits) break;
-    next += character;
-  }
-
-  return next ? `${next}${suffix}` : suffix;
-}
-
-function textWidthUnits(text: string) {
-  return Array.from(text).reduce((total, character) => {
-    if (character === " ") return total + 0.42;
-    return total + (character.charCodeAt(0) > 127 ? 0.98 : 0.62);
-  }, 0);
-}
-
 const styles = StyleSheet.create({
   buttonSticker: {
     alignItems: "center",
@@ -389,7 +352,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flex: 1,
     justifyContent: "center",
-    minHeight: 52,
     overflow: "visible"
   },
   stickerLabelOverlay: {

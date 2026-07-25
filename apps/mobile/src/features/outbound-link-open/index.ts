@@ -1,1 +1,6 @@
-export { openOutboundReviewLink } from "./model/open-outbound-link";
+export {
+  buildOutboundReviewConfirmation,
+  openOutboundReviewLink,
+  parseOutboundReviewDestination,
+  resolveOutboundReviewDestination
+} from "./model/open-outbound-link";

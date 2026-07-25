@@ -52,7 +52,16 @@ export function AnimatedActionButton({
       <Animated.View
         style={[
           styles.circle,
-          emphasis === "primary" ? { backgroundColor: theme.semantic.color.primary } : null,
+          {
+            backgroundColor:
+              emphasis === "primary"
+                ? theme.semantic.color.primary
+                : "rgba(5, 5, 7, 0.56)",
+            borderColor:
+              emphasis === "primary"
+                ? theme.semantic.color.primary
+                : "rgba(255, 255, 255, 0.2)"
+          },
           animatedStyle
         ]}
       >
@@ -71,8 +80,8 @@ const styles = StyleSheet.create({
   },
   circle: {
     alignItems: "center",
-    backgroundColor: "rgba(5, 5, 7, 0.34)",
     borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
     height: 42,
     justifyContent: "center",
     width: 42

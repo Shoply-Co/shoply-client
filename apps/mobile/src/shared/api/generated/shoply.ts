@@ -229,6 +229,12 @@ export interface MyUserEnvelope {
   data?: MyUser;
 }
 
+export interface SelectionVisibilitySettings {
+  weekly: boolean;
+  monthly: boolean;
+  editions: boolean;
+}
+
 export type BrandStatus = typeof BrandStatus[keyof typeof BrandStatus];
 
 
@@ -257,6 +263,7 @@ export interface UserProfile {
   publicReviewCount: number;
   pickedUserCount: number;
   pickedByCount: number;
+  selectionVisibility: SelectionVisibilitySettings;
 }
 
 export interface UserProfileUpdateRequest {
@@ -268,6 +275,7 @@ export interface UserProfileUpdateRequest {
   profileImageUrl?: string;
   /** @maxLength 200 */
   bio?: string;
+  selectionVisibility?: SelectionVisibilitySettings;
 }
 
 export interface UserProfileEnvelope {
@@ -1078,8 +1086,105 @@ export type ReviewDetail = ReviewSummary & {
   links: ReviewLink[];
   filterValues?: ReviewFilterValue[];
   purchaseProofs?: PurchaseProof[];
-  editVersion?: number;
+  /** @minimum 1 */
+  editVersion: number;
 };
+
+export type ReviewMutationResultPurchaseVerifiedStatus = typeof ReviewMutationResultPurchaseVerifiedStatus[keyof typeof ReviewMutationResultPurchaseVerifiedStatus];
+
+
+export const ReviewMutationResultPurchaseVerifiedStatus = {
+  none: 'none',
+  pending: 'pending',
+  verified: 'verified',
+  review_required: 'review_required',
+  rejected: 'rejected',
+} as const;
+
+export type ReviewMutationFilterValueFilterScope = typeof ReviewMutationFilterValueFilterScope[keyof typeof ReviewMutationFilterValueFilterScope];
+
+
+export const ReviewMutationFilterValueFilterScope = {
+  broad_common: 'broad_common',
+  subcategory_custom: 'subcategory_custom',
+} as const;
+
+export type ReviewMutationFilterValueValueType = typeof ReviewMutationFilterValueValueType[keyof typeof ReviewMutationFilterValueValueType];
+
+
+export const ReviewMutationFilterValueValueType = {
+  string: 'string',
+  string_array: 'string_array',
+  boolean: 'boolean',
+} as const;
+
+export type ReviewMutationFilterValueSource = typeof ReviewMutationFilterValueSource[keyof typeof ReviewMutationFilterValueSource];
+
+
+export const ReviewMutationFilterValueSource = {
+  user_input: 'user_input',
+  model_extracted: 'model_extracted',
+  admin_backfill: 'admin_backfill',
+} as const;
+
+export type ReviewMutationFilterValueValuePayload = { [key: string]: unknown };
+
+/**
+ * Normalized filter value returned inline with a review mutation when filter inputs were processed.
+ */
+export interface ReviewMutationFilterValue {
+  filterKey: string;
+  filterLabel: string;
+  filterScope: ReviewMutationFilterValueFilterScope;
+  valueType: ReviewMutationFilterValueValueType;
+  valuePayload: ReviewMutationFilterValueValuePayload;
+  normalizedValues: string[];
+  displayValues: string[];
+  source: ReviewMutationFilterValueSource;
+  confidence: number;
+  sortOrder: number;
+}
+
+/**
+ * Core review fields returned by create, owner update, and publish-request mutations without detail hydration.
+ */
+export interface ReviewMutationResult {
+  id: string;
+  authorUserId: string;
+  /** @nullable */
+  productId: string | null;
+  /** @nullable */
+  brandId: string | null;
+  categoryId: string;
+  /** @nullable */
+  title: string | null;
+  body: string;
+  /**
+     * PostgreSQL numeric values may be serialized as decimal strings.
+     * @nullable
+     */
+  purchasePrice: number | string | null;
+  /**
+     * @minLength 3
+     * @maxLength 3
+     */
+  currency: string;
+  purchaseVerifiedStatus: ReviewMutationResultPurchaseVerifiedStatus;
+  disclosureState: DisclosureState;
+  /** @minimum 0 */
+  activeLinkCount: number;
+  linkRequiredStatus: string;
+  status: ReviewStatus;
+  /** @minimum 1 */
+  editVersion: number;
+  filterValues?: ReviewMutationFilterValue[];
+  createdAt: string;
+  updatedAt: string;
+  /** @nullable */
+  deletedAt?: string | null;
+  /** @nullable */
+  publishedAt?: string | null;
+}
 
 export interface ReviewCreateRequest {
   title?: string;
@@ -1087,23 +1192,42 @@ export interface ReviewCreateRequest {
   body?: string;
   /** @minimum 0 */
   purchasePrice: number;
+  /**
+     * @minLength 3
+     * @maxLength 3
+     */
+  currency?: string;
   productId?: string;
   brandId?: string;
-  /** @maxItems 10 */
-  brandIds?: string[];
-  /** @maxItems 10 */
-  merchantSiteIds?: string[];
+  /**
+     * @minItems 1
+     * @maxItems 10
+     */
+  brandIds: string[];
+  /**
+     * @minItems 1
+     * @maxItems 10
+     */
+  merchantSiteIds: string[];
   categoryId: string;
   disclosureState: DisclosureState;
   /** @maxItems 24 */
   filterValues?: ReviewFilterInput[];
 }
 
+/**
+ * During pending_review, only title, body, purchasePrice, currency, and disclosureState may change. Identity and filter changes return 409.
+ */
 export interface ReviewUpdateRequest {
   title?: string;
   body?: string;
   /** @minimum 0 */
   purchasePrice?: number;
+  /**
+     * @minLength 3
+     * @maxLength 3
+     */
+  currency?: string;
   productId?: string;
   brandId?: string;
   /** @maxItems 10 */
@@ -1112,6 +1236,40 @@ export interface ReviewUpdateRequest {
   merchantSiteIds?: string[];
   categoryId?: string;
   disclosureState?: DisclosureState;
+  /** @maxItems 24 */
+  filterValues?: ReviewFilterInput[];
+}
+
+export type ReviewMediaUploadVariantsPayload = { [key: string]: unknown };
+
+export interface ReviewMediaUpload {
+  storageKey: string;
+  /** @nullable */
+  publicUrl?: string | null;
+  /**
+     * Generated first-frame poster storage key for video uploads.
+     * @nullable
+     */
+  thumbnailKey?: string | null;
+  /**
+     * Generated first-frame poster URL for video uploads.
+     * @nullable
+     */
+  thumbnailUrl?: string | null;
+  contentType: string;
+  /** @minimum 0 */
+  sizeBytes: number;
+  /** @minimum 0 */
+  originalSizeBytes: number;
+  sha256: string;
+  originalSha256: string;
+  /** @nullable */
+  width?: number | null;
+  /** @nullable */
+  height?: number | null;
+  /** @nullable */
+  durationMs?: number | null;
+  variantsPayload?: ReviewMediaUploadVariantsPayload;
 }
 
 export type ReviewMediaCreateRequestMediaType = typeof ReviewMediaCreateRequestMediaType[keyof typeof ReviewMediaCreateRequestMediaType];
@@ -1122,6 +1280,8 @@ export const ReviewMediaCreateRequestMediaType = {
   video: 'video',
 } as const;
 
+export type ReviewMediaCreateRequestVariantsPayload = { [key: string]: unknown };
+
 export type ReviewMediaCreateRequestStatus = typeof ReviewMediaCreateRequestStatus[keyof typeof ReviewMediaCreateRequestStatus];
 
 
@@ -1131,18 +1291,16 @@ export const ReviewMediaCreateRequestStatus = {
   rejected: 'rejected',
 } as const;
 
-export type ReviewMediaCreateRequestSafetyLabelsItem = string | { [key: string]: unknown };
-
 export interface ReviewMediaCreateRequest {
   mediaType: ReviewMediaCreateRequestMediaType;
   storageKey: string;
   thumbnailKey?: string;
+  variantsPayload?: ReviewMediaCreateRequestVariantsPayload;
   width?: number;
   height?: number;
   durationMs?: number;
   sortOrder?: number;
   status?: ReviewMediaCreateRequestStatus;
-  safetyLabels?: ReviewMediaCreateRequestSafetyLabelsItem[];
 }
 
 export interface ReviewMediaEnvelope {
@@ -1195,15 +1353,18 @@ export type ReviewLinkUpdateRequestStatus = typeof ReviewLinkUpdateRequestStatus
 
 
 export const ReviewLinkUpdateRequestStatus = {
-  active: 'active',
-  replaced: 'replaced',
   deleted: 'deleted',
 } as const;
 
+/**
+ * Owners may rename an active link or delete it. Moderation states and reactivation are not owner-editable.
+ */
 export interface ReviewLinkUpdateRequest {
+  /**
+     * @minLength 1
+     * @maxLength 120
+     */
   label?: string;
-  replacementUrl?: string;
-  replacementCommerceDestinationId?: string;
   status?: ReviewLinkUpdateRequestStatus;
 }
 
@@ -1384,6 +1545,8 @@ export interface EventContextRequest {
   sessionId?: string;
   clientEventId?: string;
   occurredAt?: string;
+  /** @maxLength 80 */
+  sourceSurface?: string;
 }
 
 export type HomeItemType = typeof HomeItemType[keyof typeof HomeItemType];
@@ -1525,6 +1688,35 @@ export type HomeItemData = ReviewSummary & {
   clientTreatment?: ClientTreatment;
 } | Brand | Category | CreatorSummary | CollectionSummary | ContentSummary | BannerSummary;
 
+/**
+ * 실제 추천 점수의 주된 근거. 충족되지 않은 개인화 신호는 선택하지 않는다.
+ */
+export type RecommendationReasonCode = typeof RecommendationReasonCode[keyof typeof RecommendationReasonCode];
+
+
+export const RecommendationReasonCode = {
+  taste_match: 'taste_match',
+  category_match: 'category_match',
+  brand_match: 'brand_match',
+  creator_match: 'creator_match',
+  related_interest: 'related_interest',
+  recent_search_match: 'recent_search_match',
+  shared_audience: 'shared_audience',
+  hot_saved: 'hot_saved',
+  hot_link_interest: 'hot_link_interest',
+  hot_deep_view: 'hot_deep_view',
+  hot_satisfied: 'hot_satisfied',
+  monthly_saved: 'monthly_saved',
+  monthly_link_interest: 'monthly_link_interest',
+  monthly_deep_view: 'monthly_deep_view',
+  monthly_favorite: 'monthly_favorite',
+  quality_review: 'quality_review',
+  media_rich: 'media_rich',
+  purchase_verified: 'purchase_verified',
+  fresh_review: 'fresh_review',
+  emerging_creator: 'emerging_creator',
+} as const;
+
 export interface HomeItem {
   itemType: HomeItemType;
   itemId: string;
@@ -1533,21 +1725,21 @@ export interface HomeItem {
   sponsored?: boolean;
   /** @nullable */
   disclosureLabel?: string | null;
+  reasonCode: RecommendationReasonCode;
+  reasonLabel: string;
   scorePayload: RankingScorePayload;
   data: HomeItemData;
 }
 
-export type HomeSectionType = typeof HomeSectionType[keyof typeof HomeSectionType];
+export type HomeSectionKey = typeof HomeSectionKey[keyof typeof HomeSectionKey];
 
 
-export const HomeSectionType = {
-  hero: 'hero',
-  horizontal: 'horizontal',
-  vertical: 'vertical',
-  grid: 'grid',
-  carousel: 'carousel',
-  editorial: 'editorial',
-  ad: 'ad',
+export const HomeSectionKey = {
+  'for-you': 'for-you',
+  'hot-reviews': 'hot-reviews',
+  'sponsor-slot': 'sponsor-slot',
+  'monthly-category': 'monthly-category',
+  'shoply-discovery': 'shoply-discovery',
 } as const;
 
 export type HomeSectionSource = typeof HomeSectionSource[keyof typeof HomeSectionSource];
@@ -1568,21 +1760,38 @@ export type HomeSectionLayout = typeof HomeSectionLayout[keyof typeof HomeSectio
 
 
 export const HomeSectionLayout = {
-  single: 'single',
+  feed: 'feed',
   horizontal: 'horizontal',
-  vertical: 'vertical',
-  grid: 'grid',
-  carousel: 'carousel',
+  single: 'single',
 } as const;
 
+export type HomeSectionState = typeof HomeSectionState[keyof typeof HomeSectionState];
+
+
+export const HomeSectionState = {
+  ready: 'ready',
+  fallback: 'fallback',
+  empty: 'empty',
+} as const;
+
+export type HomeSectionContext = {
+  /** @nullable */
+  categoryId?: string | null;
+  /** @nullable */
+  categoryName?: string | null;
+};
+
 export interface HomeSection {
-  id: string;
-  type: HomeSectionType;
+  key: HomeSectionKey;
   title: string;
   /** @nullable */
   subtitle?: string | null;
   source: HomeSectionSource;
   layout: HomeSectionLayout;
+  /** @minimum 0 */
+  insertAfterReviewCount?: number;
+  state: HomeSectionState;
+  context?: HomeSectionContext;
   items: HomeItem[];
 }
 
@@ -1620,11 +1829,71 @@ export interface SearchSuggestionEnvelope {
   data?: SearchSuggestionEnvelopeData;
 }
 
+export type SearchFallbackLevel = typeof SearchFallbackLevel[keyof typeof SearchFallbackLevel];
+
+
+export const SearchFallbackLevel = {
+  exact_entity: 'exact_entity',
+  same_leaf: 'same_leaf',
+  related_category: 'related_category',
+  ancestor_domain: 'ancestor_domain',
+  category_only: 'category_only',
+} as const;
+
+export interface SearchFallbackAttemptedLevel {
+  id: SearchFallbackLevel;
+  /** @minimum 0 */
+  index: number;
+  /** @minimum 0 */
+  candidateCount: number;
+  categoryIds?: string[];
+}
+
+export type SearchFallbackTerminalActionType = typeof SearchFallbackTerminalActionType[keyof typeof SearchFallbackTerminalActionType];
+
+
+export const SearchFallbackTerminalActionType = {
+  open_category: 'open_category',
+} as const;
+
+export interface SearchFallbackTerminalAction {
+  type: SearchFallbackTerminalActionType;
+  categoryId: string;
+  label: string;
+}
+
+export type SearchFallbackMetaReason = typeof SearchFallbackMetaReason[keyof typeof SearchFallbackMetaReason];
+
+
+export const SearchFallbackMetaReason = {
+  exact_match: 'exact_match',
+  stricter_levels_empty: 'stricter_levels_empty',
+  no_review_candidates: 'no_review_candidates',
+  cursor_level_exhausted: 'cursor_level_exhausted',
+} as const;
+
+export interface SearchFallbackMeta {
+  planVersion: string;
+  applied: boolean;
+  selectedLevel: SearchFallbackLevel;
+  /** @minimum 0 */
+  selectedLevelIndex: number;
+  reason: SearchFallbackMetaReason;
+  attemptedLevels: SearchFallbackAttemptedLevel[];
+  preservedConstraints: string[];
+  relaxedConstraints: string[];
+  selectedCategoryIds: string[];
+  /** @nullable */
+  displayLabel?: string | null;
+  terminalAction?: SearchFallbackTerminalAction | null;
+}
+
 export type SearchReviewListEnvelopeSearchMeta = {
   resultCount?: number;
   policyFiltered?: boolean;
   /** @nullable */
   searchLogId?: string | null;
+  fallback?: SearchFallbackMeta;
 };
 
 export interface SearchReviewListEnvelope {
@@ -1677,8 +1946,31 @@ export interface ReviewSummaryListEnvelope {
   page?: Page;
 }
 
+export type _ActivityReviewSummaryActivityTypesItem = typeof _ActivityReviewSummaryActivityTypesItem[keyof typeof _ActivityReviewSummaryActivityTypesItem];
+
+
+export const _ActivityReviewSummaryActivityTypesItem = {
+  view: 'view',
+  like: 'like',
+  save: 'save',
+} as const;
+
+export type ActivityReviewSummary = ReviewSummary & {
+  _activityTypes: _ActivityReviewSummaryActivityTypesItem[];
+  _activityAt: string;
+};
+
+export interface ActivityReviewSummaryListEnvelope {
+  data?: ActivityReviewSummary[];
+  page?: Page;
+}
+
 export interface ReviewDetailEnvelope {
   data?: ReviewDetail;
+}
+
+export interface ReviewMutationEnvelope {
+  data: ReviewMutationResult;
 }
 
 export type EventCaptureRequestPayload = { [key: string]: unknown };
@@ -2992,22 +3284,72 @@ export type ReviewModerationDecisionRequestDecision = typeof ReviewModerationDec
 
 
 export const ReviewModerationDecisionRequestDecision = {
-  publish: 'publish',
-  limit: 'limit',
-  hide: 'hide',
+  approve: 'approve',
   reject: 'reject',
-  restore: 'restore',
 } as const;
 
 export interface ReviewModerationDecisionRequest {
   decision: ReviewModerationDecisionRequestDecision;
-  reason?: string;
-  holdRewards?: boolean;
+  /** @minimum 1 */
+  expectedEditVersion: number;
+  /** @maxLength 1000 */
+  reasonText?: string;
+}
+
+export type AdminReviewListItemPurchaseVerifiedStatus = typeof AdminReviewListItemPurchaseVerifiedStatus[keyof typeof AdminReviewListItemPurchaseVerifiedStatus];
+
+
+export const AdminReviewListItemPurchaseVerifiedStatus = {
+  none: 'none',
+  pending: 'pending',
+  verified: 'verified',
+  review_required: 'review_required',
+  rejected: 'rejected',
+} as const;
+
+/**
+ * Raw review core row returned by the moderation queue without author, metrics, media, links, or catalog hydration.
+ */
+export interface AdminReviewListItem {
+  id: string;
+  authorUserId: string;
+  /** @nullable */
+  productId: string | null;
+  /** @nullable */
+  brandId: string | null;
+  categoryId: string;
+  /** @nullable */
+  title: string | null;
+  body: string;
+  /**
+     * PostgreSQL numeric values are serialized as decimal strings; the in-memory runtime uses numbers.
+     * @nullable
+     */
+  purchasePrice: number | string | null;
+  /**
+     * @minLength 3
+     * @maxLength 3
+     */
+  currency: string;
+  purchaseVerifiedStatus: AdminReviewListItemPurchaseVerifiedStatus;
+  disclosureState: DisclosureState;
+  /** @minimum 0 */
+  activeLinkCount: number;
+  linkRequiredStatus: string;
+  status: ReviewStatus;
+  /** @minimum 1 */
+  editVersion: number;
+  /** @nullable */
+  publishedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /** @nullable */
+  deletedAt: string | null;
 }
 
 export interface AdminReviewListEnvelope {
-  data?: ReviewDetail[];
-  page?: Page;
+  data: AdminReviewListItem[];
+  page: Page;
 }
 
 export type AbuseStage = typeof AbuseStage[keyof typeof AbuseStage];
@@ -3247,6 +3589,87 @@ export interface MagazineSummary {
   /** @nullable */
   publishedAt?: string | null;
   updatedAt: string;
+}
+
+export interface CreatorRecommendationCreator {
+  userId: string;
+  nickname: string;
+  /** @nullable */
+  profileImageUrl?: string | null;
+  /** @nullable */
+  bio?: string | null;
+  /** @nullable */
+  trustBadgeLevel?: string | null;
+  /** @minimum 0 */
+  publicReviewCount: number;
+  /** @minimum 0 */
+  pickedByCount: number;
+}
+
+export interface CreatorRecommendationPreviewMedia {
+  reviewId: string;
+  mediaUrl: string;
+  /** @nullable */
+  categoryName?: string | null;
+}
+
+export interface CreatorRecommendationMagazine {
+  id: string;
+  issueLabel: string;
+  /** @nullable */
+  coverImageUrl?: string | null;
+}
+
+export type CreatorRecommendationMetadataRetrievalSourcesItem = typeof CreatorRecommendationMetadataRetrievalSourcesItem[keyof typeof CreatorRecommendationMetadataRetrievalSourcesItem];
+
+
+export const CreatorRecommendationMetadataRetrievalSourcesItem = {
+  taste_embedding: 'taste_embedding',
+  category_affinity: 'category_affinity',
+  shared_audience: 'shared_audience',
+  recent_search: 'recent_search',
+  fresh_creator: 'fresh_creator',
+  quality_pool: 'quality_pool',
+  public_content_fallback: 'public_content_fallback',
+} as const;
+
+export interface CreatorRecommendationMetadata {
+  /** @minimum 1 */
+  rank: number;
+  trackingToken: string;
+  modelVersion: string;
+  retrievalSources: CreatorRecommendationMetadataRetrievalSourcesItem[];
+  reasonCode: RecommendationReasonCode;
+  reasonLabel: string;
+}
+
+export interface CreatorRecommendation {
+  creator: CreatorRecommendationCreator;
+  /** @maxItems 3 */
+  previewMedia: CreatorRecommendationPreviewMedia[];
+  latestMagazine?: CreatorRecommendationMagazine | null;
+  isPicked: boolean;
+  recommendation: CreatorRecommendationMetadata;
+}
+
+export type CreatorRecommendationEnvelopeDataSurface = typeof CreatorRecommendationEnvelopeDataSurface[keyof typeof CreatorRecommendationEnvelopeDataSurface];
+
+
+export const CreatorRecommendationEnvelopeDataSurface = {
+  creator_discovery: 'creator_discovery',
+} as const;
+
+export type CreatorRecommendationEnvelopeData = {
+  surface: CreatorRecommendationEnvelopeDataSurface;
+  personalized: boolean;
+  coldStart: boolean;
+  modelVersion: string;
+  items: CreatorRecommendation[];
+};
+
+export interface CreatorRecommendationEnvelope {
+  data: CreatorRecommendationEnvelopeData;
+  meta?: Meta;
 }
 
 export type MagazineEditorialBlockBlockType = typeof MagazineEditorialBlockBlockType[keyof typeof MagazineEditorialBlockBlockType];
@@ -3492,6 +3915,34 @@ export interface UpdateMagazineRequest {
   /** @nullable */
   coverMediaId?: string | null;
   sectionLayoutOverride?: UpdateMagazineRequestSectionLayoutOverride;
+}
+
+export interface CreateMagazineSectionRequest {
+  /**
+     * @minLength 1
+     * @maxLength 22
+     */
+  title?: string;
+}
+
+export interface UpdateMagazineSectionRequest {
+  /**
+     * @minLength 1
+     * @maxLength 22
+     */
+  title: string;
+}
+
+export type UpdateMagazineVisibilityRequestVisibility = typeof UpdateMagazineVisibilityRequestVisibility[keyof typeof UpdateMagazineVisibilityRequestVisibility];
+
+
+export const UpdateMagazineVisibilityRequestVisibility = {
+  private: 'private',
+  public: 'public',
+} as const;
+
+export interface UpdateMagazineVisibilityRequest {
+  visibility: UpdateMagazineVisibilityRequestVisibility;
 }
 
 export type ReorderMagazineItemsRequestItemsItemCropPayload = {
@@ -3796,7 +4247,29 @@ cursor?: CursorParameter;
  * @maximum 100
  */
 limit?: LimitParameter;
+/**
+ * Set false when requesting a deferred horizontal home section only.
+ */
+includeFeed?: boolean;
+/**
+ * Set false for the fast initial review feed request.
+ */
+includeRails?: boolean;
+/**
+ * Limits a deferred rail request to the section entering the viewport.
+ */
+sectionKey?: GetHomeSectionKeyItem[];
 };
+
+export type GetHomeSectionKeyItem = typeof GetHomeSectionKeyItem[keyof typeof GetHomeSectionKeyItem];
+
+
+export const GetHomeSectionKeyItem = {
+  'hot-reviews': 'hot-reviews',
+  'sponsor-slot': 'sponsor-slot',
+  'monthly-category': 'monthly-category',
+  'shoply-discovery': 'shoply-discovery',
+} as const;
 
 export type GetRecommendationCandidatesParams = {
 surface?: GetRecommendationCandidatesSurface;
@@ -3925,6 +4398,50 @@ export const GetSearchBlendedSort = {
   valid_engagement: 'valid_engagement',
 } as const;
 
+export type UploadReviewMediaBodyMediaType = typeof UploadReviewMediaBodyMediaType[keyof typeof UploadReviewMediaBodyMediaType];
+
+
+export const UploadReviewMediaBodyMediaType = {
+  image: 'image',
+  video: 'video',
+} as const;
+
+export type UploadReviewMediaBody = {
+  file: Blob;
+  mediaType: UploadReviewMediaBodyMediaType;
+  /** @maxLength 255 */
+  fileName?: string;
+  /**
+     * @minimum 1
+     * @maximum 90000
+     */
+  durationMs?: number;
+  /**
+     * @minimum 0
+     * @maximum 60000
+     */
+  trimStartMs?: number;
+  /**
+     * @minimum 1
+     * @maximum 30000
+     */
+  trimDurationMs?: number;
+};
+
+export type UploadPurchaseProofBodyProofType = typeof UploadPurchaseProofBodyProofType[keyof typeof UploadPurchaseProofBodyProofType];
+
+
+export const UploadPurchaseProofBodyProofType = {
+  receipt: 'receipt',
+} as const;
+
+export type UploadPurchaseProofBody = {
+  file: Blob;
+  proofType: UploadPurchaseProofBodyProofType;
+  /** @maxLength 255 */
+  fileName?: string;
+};
+
 export type GetReviewsParams = {
 categoryId?: string;
 brandId?: string;
@@ -3960,7 +4477,7 @@ limit?: LimitParameter;
 };
 
 export type GetUsersMeActivityReviewsParams = {
-type: GetUsersMeActivityReviewsType;
+type?: GetUsersMeActivityReviewsType;
 cursor?: CursorParameter;
 /**
  * @minimum 1
@@ -4307,6 +4824,30 @@ export type DiscoverMagazinesParams = {
  * @maximum 100
  */
 limit?: LimitParameter;
+};
+
+export type ListCreatorRecommendationsParams = {
+/**
+ * @minimum 1
+ * @maximum 100
+ */
+limit?: LimitParameter;
+/**
+ * @maxLength 120
+ */
+refreshSeed?: string;
+/**
+ * @maxItems 100
+ */
+excludeCreatorIds?: string[];
+/**
+ * Return only creators with a published public custom selection.
+ */
+requireCustomSelection?: boolean;
+/**
+ * Restrict recommendations to creators with public reviews in this category or its descendants.
+ */
+categoryId?: string;
 };
 
 export type UpdateMagazineEditorialBlockBody = {
@@ -4900,7 +5441,7 @@ export const getPatchUsersMeProfileUrl = () => {
 }
 
 /**
- * @summary Update public profile fields
+ * @summary Update public profile fields and selection visibility settings
  */
 export const patchUsersMeProfile = async (userProfileUpdateRequest: UserProfileUpdateRequest, options?: RequestInit): Promise<patchUsersMeProfileResponse> => {
 
@@ -5576,6 +6117,14 @@ export const getGetHomeUrl = (params?: GetHomeParams,) => {
   const normalizedParams = new URLSearchParams();
 
   Object.entries(params || {}).forEach(([key, value]) => {
+    const explodeParameters = ["sectionKey"];
+
+    if (Array.isArray(value) && explodeParameters.includes(key)) {
+      value.forEach((v) => {
+        normalizedParams.append(key, v === null ? 'null' : String(v));
+      });
+      return;
+    }
 
     if (value !== undefined) {
       normalizedParams.append(key, value === null ? 'null' : String(value))
@@ -5794,6 +6343,100 @@ export const getSearchBlended = async (params?: GetSearchBlendedParams, options?
 
 
 
+export type uploadReviewMediaResponse201 = {
+  data: ReviewMediaUpload
+  status: 201
+}
+
+export type uploadReviewMediaResponseSuccess = (uploadReviewMediaResponse201) & {
+  headers: Headers;
+};
+;
+
+export type uploadReviewMediaResponse = (uploadReviewMediaResponseSuccess)
+
+export const getUploadReviewMediaUrl = () => {
+
+
+
+
+  return `/uploads/review-media`
+}
+
+/**
+ * Video sources may be up to 90 seconds. Only the selected segment of up to 30 seconds is transcoded and stored.
+ * @summary Upload an image or a selected video segment for a review
+ */
+export const uploadReviewMedia = async (uploadReviewMediaBody: UploadReviewMediaBody, options?: RequestInit): Promise<uploadReviewMediaResponse> => {
+    const formData = new FormData();
+formData.append(`file`, uploadReviewMediaBody.file);
+formData.append(`mediaType`, uploadReviewMediaBody.mediaType);
+if(uploadReviewMediaBody.fileName !== undefined) {
+ formData.append(`fileName`, uploadReviewMediaBody.fileName);
+ }
+if(uploadReviewMediaBody.durationMs !== undefined) {
+ formData.append(`durationMs`, uploadReviewMediaBody.durationMs.toString())
+ }
+if(uploadReviewMediaBody.trimStartMs !== undefined) {
+ formData.append(`trimStartMs`, uploadReviewMediaBody.trimStartMs.toString())
+ }
+if(uploadReviewMediaBody.trimDurationMs !== undefined) {
+ formData.append(`trimDurationMs`, uploadReviewMediaBody.trimDurationMs.toString())
+ }
+
+  return shoplyFetch<uploadReviewMediaResponse>(getUploadReviewMediaUrl(),
+  {
+    ...options,
+    method: 'POST'
+    ,
+    body: formData
+  }
+);}
+
+
+
+export type uploadPurchaseProofResponse201 = {
+  data: ReviewMediaUpload
+  status: 201
+}
+
+export type uploadPurchaseProofResponseSuccess = (uploadPurchaseProofResponse201) & {
+  headers: Headers;
+};
+;
+
+export type uploadPurchaseProofResponse = (uploadPurchaseProofResponseSuccess)
+
+export const getUploadPurchaseProofUrl = () => {
+
+
+
+
+  return `/uploads/purchase-proofs`
+}
+
+/**
+ * @summary Upload a private purchase proof image before attaching its metadata
+ */
+export const uploadPurchaseProof = async (uploadPurchaseProofBody: UploadPurchaseProofBody, options?: RequestInit): Promise<uploadPurchaseProofResponse> => {
+    const formData = new FormData();
+formData.append(`file`, uploadPurchaseProofBody.file);
+formData.append(`proofType`, uploadPurchaseProofBody.proofType);
+if(uploadPurchaseProofBody.fileName !== undefined) {
+ formData.append(`fileName`, uploadPurchaseProofBody.fileName);
+ }
+
+  return shoplyFetch<uploadPurchaseProofResponse>(getUploadPurchaseProofUrl(),
+  {
+    ...options,
+    method: 'POST'
+    ,
+    body: formData
+  }
+);}
+
+
+
 export type getReviewsResponse200 = {
   data: ReviewSummaryListEnvelope
   status: 200
@@ -5838,19 +6481,19 @@ export const getReviews = async (params?: GetReviewsParams, options?: RequestIni
 
 
 export type postReviewsResponse201 = {
-  data: ReviewDetailEnvelope
+  data: ReviewMutationEnvelope
   status: 201
 }
 
-export type postReviewsResponse422 = {
+export type postReviewsResponse400 = {
   data: ValidationErrorResponse
-  status: 422
+  status: 400
 }
 
 export type postReviewsResponseSuccess = (postReviewsResponse201) & {
   headers: Headers;
 };
-export type postReviewsResponseError = (postReviewsResponse422) & {
+export type postReviewsResponseError = (postReviewsResponse400) & {
   headers: Headers;
 };
 
@@ -5865,6 +6508,7 @@ export const getPostReviewsUrl = () => {
 }
 
 /**
+ * Brand and merchant selections are required when the final submission flow creates its draft.
  * @summary Create a draft review
  */
 export const postReviews = async (reviewCreateRequest: ReviewCreateRequest, options?: RequestInit): Promise<postReviewsResponse> => {
@@ -5924,7 +6568,7 @@ export const getReviewsReviewId = async (reviewId: string, options?: RequestInit
 
 
 export type patchReviewsReviewIdResponse200 = {
-  data: ReviewDetailEnvelope
+  data: ReviewMutationEnvelope
   status: 200
 }
 
@@ -5951,7 +6595,7 @@ export const getPatchReviewsReviewIdUrl = (reviewId: string,) => {
 }
 
 /**
- * @summary Update review draft or editable published review fields
+ * @summary Update editable draft, pending-review, or published review fields
  */
 export const patchReviewsReviewId = async (reviewId: string,
     reviewUpdateRequest: ReviewUpdateRequest, options?: RequestInit): Promise<patchReviewsReviewIdResponse> => {
@@ -6010,9 +6654,9 @@ export const deleteReviewsReviewId = async (reviewId: string, options?: RequestI
 
 
 
-export type postReviewsReviewIdPublishRequestsResponse200 = {
-  data: ReviewDetailEnvelope
-  status: 200
+export type postReviewsReviewIdPublishRequestsResponse201 = {
+  data: ReviewMutationEnvelope
+  status: 201
 }
 
 export type postReviewsReviewIdPublishRequestsResponse409 = {
@@ -6020,7 +6664,7 @@ export type postReviewsReviewIdPublishRequestsResponse409 = {
   status: 409
 }
 
-export type postReviewsReviewIdPublishRequestsResponseSuccess = (postReviewsReviewIdPublishRequestsResponse200) & {
+export type postReviewsReviewIdPublishRequestsResponseSuccess = (postReviewsReviewIdPublishRequestsResponse201) & {
   headers: Headers;
 };
 export type postReviewsReviewIdPublishRequestsResponseError = (postReviewsReviewIdPublishRequestsResponse409) & {
@@ -6038,7 +6682,7 @@ export const getPostReviewsReviewIdPublishRequestsUrl = (reviewId: string,) => {
 }
 
 /**
- * Requires at least one ready media and one active or review_required link.
+ * Requires at least one brand, one merchant site, one ready media, and one active or review_required link.
  * @summary Request publication or moderation review for a draft review
  */
 export const postReviewsReviewIdPublishRequests = async (reviewId: string, options?: RequestInit): Promise<postReviewsReviewIdPublishRequestsResponse> => {
@@ -6059,12 +6703,19 @@ export type postReviewsReviewIdMediaResponse201 = {
   status: 201
 }
 
+export type postReviewsReviewIdMediaResponse409 = {
+  data: ErrorEnvelope
+  status: 409
+}
+
 export type postReviewsReviewIdMediaResponseSuccess = (postReviewsReviewIdMediaResponse201) & {
   headers: Headers;
 };
-;
+export type postReviewsReviewIdMediaResponseError = (postReviewsReviewIdMediaResponse409) & {
+  headers: Headers;
+};
 
-export type postReviewsReviewIdMediaResponse = (postReviewsReviewIdMediaResponseSuccess)
+export type postReviewsReviewIdMediaResponse = (postReviewsReviewIdMediaResponseSuccess | postReviewsReviewIdMediaResponseError)
 
 export const getPostReviewsReviewIdMediaUrl = (reviewId: string,) => {
 
@@ -6096,6 +6747,11 @@ export type postReviewsReviewIdLinksResponse201 = {
   status: 201
 }
 
+export type postReviewsReviewIdLinksResponse409 = {
+  data: ErrorEnvelope
+  status: 409
+}
+
 export type postReviewsReviewIdLinksResponse422 = {
   data: ValidationErrorResponse
   status: 422
@@ -6104,7 +6760,7 @@ export type postReviewsReviewIdLinksResponse422 = {
 export type postReviewsReviewIdLinksResponseSuccess = (postReviewsReviewIdLinksResponse201) & {
   headers: Headers;
 };
-export type postReviewsReviewIdLinksResponseError = (postReviewsReviewIdLinksResponse422) & {
+export type postReviewsReviewIdLinksResponseError = (postReviewsReviewIdLinksResponse409 | postReviewsReviewIdLinksResponse422) & {
   headers: Headers;
 };
 
@@ -6145,10 +6801,15 @@ export type patchReviewsReviewIdLinksLinkIdResponse409 = {
   status: 409
 }
 
+export type patchReviewsReviewIdLinksLinkIdResponse422 = {
+  data: ValidationErrorResponse
+  status: 422
+}
+
 export type patchReviewsReviewIdLinksLinkIdResponseSuccess = (patchReviewsReviewIdLinksLinkIdResponse200) & {
   headers: Headers;
 };
-export type patchReviewsReviewIdLinksLinkIdResponseError = (patchReviewsReviewIdLinksLinkIdResponse409) & {
+export type patchReviewsReviewIdLinksLinkIdResponseError = (patchReviewsReviewIdLinksLinkIdResponse409 | patchReviewsReviewIdLinksLinkIdResponse422) & {
   headers: Headers;
 };
 
@@ -6164,7 +6825,7 @@ export const getPatchReviewsReviewIdLinksLinkIdUrl = (reviewId: string,
 }
 
 /**
- * @summary Replace or update a review link
+ * @summary Rename or delete an owned review link
  */
 export const patchReviewsReviewIdLinksLinkId = async (reviewId: string,
     linkId: string,
@@ -6555,7 +7216,7 @@ export const getListPublicProfileMagazinesUrl = (userId: string,) => {
 }
 
 /**
- * @summary List the profile owner's public published custom magazine issues
+ * @summary List the profile owner's visible weekly, monthly, and edition selections
  */
 export const listPublicProfileMagazines = async (userId: string, options?: RequestInit): Promise<listPublicProfileMagazinesResponse> => {
 
@@ -6715,7 +7376,7 @@ export const deleteUsersMeFavoriteBrandsBrandId = async (brandId: string, option
 
 
 export type getUsersMeActivityReviewsResponse200 = {
-  data: ReviewSummaryListEnvelope
+  data: ActivityReviewSummaryListEnvelope
   status: 200
 }
 
@@ -6726,7 +7387,7 @@ export type getUsersMeActivityReviewsResponseSuccess = (getUsersMeActivityReview
 
 export type getUsersMeActivityReviewsResponse = (getUsersMeActivityReviewsResponseSuccess)
 
-export const getGetUsersMeActivityReviewsUrl = (params: GetUsersMeActivityReviewsParams,) => {
+export const getGetUsersMeActivityReviewsUrl = (params?: GetUsersMeActivityReviewsParams,) => {
   const normalizedParams = new URLSearchParams();
 
   Object.entries(params || {}).forEach(([key, value]) => {
@@ -6744,7 +7405,7 @@ export const getGetUsersMeActivityReviewsUrl = (params: GetUsersMeActivityReview
 /**
  * @summary List my viewed, liked, and saved reviews
  */
-export const getUsersMeActivityReviews = async (params: GetUsersMeActivityReviewsParams, options?: RequestInit): Promise<getUsersMeActivityReviewsResponse> => {
+export const getUsersMeActivityReviews = async (params?: GetUsersMeActivityReviewsParams, options?: RequestInit): Promise<getUsersMeActivityReviewsResponse> => {
 
   return shoplyFetch<getUsersMeActivityReviewsResponse>(getGetUsersMeActivityReviewsUrl(params),
   {
@@ -7621,17 +8282,24 @@ export const getAdminReviews = async (params?: GetAdminReviewsParams, options?: 
 
 
 
-export type postAdminReviewsReviewIdModerationDecisionsResponse200 = {
-  data: ReviewDetailEnvelope
-  status: 200
+export type postAdminReviewsReviewIdModerationDecisionsResponse201 = {
+  data: ReviewMutationEnvelope
+  status: 201
 }
 
-export type postAdminReviewsReviewIdModerationDecisionsResponseSuccess = (postAdminReviewsReviewIdModerationDecisionsResponse200) & {
+export type postAdminReviewsReviewIdModerationDecisionsResponse409 = {
+  data: ErrorEnvelope
+  status: 409
+}
+
+export type postAdminReviewsReviewIdModerationDecisionsResponseSuccess = (postAdminReviewsReviewIdModerationDecisionsResponse201) & {
   headers: Headers;
 };
-;
+export type postAdminReviewsReviewIdModerationDecisionsResponseError = (postAdminReviewsReviewIdModerationDecisionsResponse409) & {
+  headers: Headers;
+};
 
-export type postAdminReviewsReviewIdModerationDecisionsResponse = (postAdminReviewsReviewIdModerationDecisionsResponseSuccess)
+export type postAdminReviewsReviewIdModerationDecisionsResponse = (postAdminReviewsReviewIdModerationDecisionsResponseSuccess | postAdminReviewsReviewIdModerationDecisionsResponseError)
 
 export const getPostAdminReviewsReviewIdModerationDecisionsUrl = (reviewId: string,) => {
 
@@ -8830,6 +9498,60 @@ export const discoverMagazines = async (params?: DiscoverMagazinesParams, option
 
 
 
+export type listCreatorRecommendationsResponse200 = {
+  data: CreatorRecommendationEnvelope
+  status: 200
+}
+
+export type listCreatorRecommendationsResponseSuccess = (listCreatorRecommendationsResponse200) & {
+  headers: Headers;
+};
+;
+
+export type listCreatorRecommendationsResponse = (listCreatorRecommendationsResponseSuccess)
+
+export const getListCreatorRecommendationsUrl = (params?: ListCreatorRecommendationsParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    const explodeParameters = ["excludeCreatorIds"];
+
+    if (Array.isArray(value) && explodeParameters.includes(key)) {
+      value.forEach((v) => {
+        normalizedParams.append(key, v === null ? 'null' : String(v));
+      });
+      return;
+    }
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/creator-recommendations?${stringifiedParams}` : `/creator-recommendations`
+}
+
+/**
+ * Candidate generation uses only public creator content plus consented product behavior.
+ * Age, gender, identity-verification, payout, and KYC attributes are not ranking inputs.
+ * A refreshSeed keeps order stable within one view and permits controlled rotation on refresh.
+ * @summary Recommend public creator profiles with controlled rotation and cold-start fallback
+ */
+export const listCreatorRecommendations = async (params?: ListCreatorRecommendationsParams, options?: RequestInit): Promise<listCreatorRecommendationsResponse> => {
+
+  return shoplyFetch<listCreatorRecommendationsResponse>(getListCreatorRecommendationsUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
 export type createCustomMagazineResponse201 = {
   data: MagazineIssueEnvelope
   status: 201
@@ -9035,6 +9757,145 @@ export const deleteMagazineIssue = async (issueId: string, options?: RequestInit
     method: 'DELETE'
 
 
+  }
+);}
+
+
+
+export type updateMagazineVisibilityResponse200 = {
+  data: MagazineIssueEnvelope
+  status: 200
+}
+
+export type updateMagazineVisibilityResponse403 = {
+  data: ForbiddenResponse
+  status: 403
+}
+
+export type updateMagazineVisibilityResponse404 = {
+  data: NotFoundResponse
+  status: 404
+}
+
+export type updateMagazineVisibilityResponseSuccess = (updateMagazineVisibilityResponse200) & {
+  headers: Headers;
+};
+export type updateMagazineVisibilityResponseError = (updateMagazineVisibilityResponse403 | updateMagazineVisibilityResponse404) & {
+  headers: Headers;
+};
+
+export type updateMagazineVisibilityResponse = (updateMagazineVisibilityResponseSuccess | updateMagazineVisibilityResponseError)
+
+export const getUpdateMagazineVisibilityUrl = (issueId: string,) => {
+
+
+
+
+  return `/magazines/${issueId}/visibility`
+}
+
+/**
+ * @summary Choose whether an owned selection is visible on the profile or only to its owner
+ */
+export const updateMagazineVisibility = async (issueId: string,
+    updateMagazineVisibilityRequest: UpdateMagazineVisibilityRequest, options?: RequestInit): Promise<updateMagazineVisibilityResponse> => {
+
+  return shoplyFetch<updateMagazineVisibilityResponse>(getUpdateMagazineVisibilityUrl(issueId),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(updateMagazineVisibilityRequest)
+  }
+);}
+
+
+
+export type createMagazineSectionResponse200 = {
+  data: MagazineIssueEnvelope
+  status: 200
+}
+
+export type createMagazineSectionResponse422 = {
+  data: ValidationErrorResponse
+  status: 422
+}
+
+export type createMagazineSectionResponseSuccess = (createMagazineSectionResponse200) & {
+  headers: Headers;
+};
+export type createMagazineSectionResponseError = (createMagazineSectionResponse422) & {
+  headers: Headers;
+};
+
+export type createMagazineSectionResponse = (createMagazineSectionResponseSuccess | createMagazineSectionResponseError)
+
+export const getCreateMagazineSectionUrl = (issueId: string,) => {
+
+
+
+
+  return `/magazines/${issueId}/sections`
+}
+
+/**
+ * @summary Add another fixed-grid section to a custom edition
+ */
+export const createMagazineSection = async (issueId: string,
+    createMagazineSectionRequest: CreateMagazineSectionRequest, options?: RequestInit): Promise<createMagazineSectionResponse> => {
+
+  return shoplyFetch<createMagazineSectionResponse>(getCreateMagazineSectionUrl(issueId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(createMagazineSectionRequest)
+  }
+);}
+
+
+
+export type updateMagazineSectionResponse200 = {
+  data: MagazineIssueEnvelope
+  status: 200
+}
+
+export type updateMagazineSectionResponse404 = {
+  data: NotFoundResponse
+  status: 404
+}
+
+export type updateMagazineSectionResponseSuccess = (updateMagazineSectionResponse200) & {
+  headers: Headers;
+};
+export type updateMagazineSectionResponseError = (updateMagazineSectionResponse404) & {
+  headers: Headers;
+};
+
+export type updateMagazineSectionResponse = (updateMagazineSectionResponseSuccess | updateMagazineSectionResponseError)
+
+export const getUpdateMagazineSectionUrl = (issueId: string,
+    sectionId: string,) => {
+
+
+
+
+  return `/magazines/${issueId}/sections/${sectionId}`
+}
+
+/**
+ * @summary Rename a section in a custom edition
+ */
+export const updateMagazineSection = async (issueId: string,
+    sectionId: string,
+    updateMagazineSectionRequest: UpdateMagazineSectionRequest, options?: RequestInit): Promise<updateMagazineSectionResponse> => {
+
+  return shoplyFetch<updateMagazineSectionResponse>(getUpdateMagazineSectionUrl(issueId,sectionId),
+  {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(updateMagazineSectionRequest)
   }
 );}
 

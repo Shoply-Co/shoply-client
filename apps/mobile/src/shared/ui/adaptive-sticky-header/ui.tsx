@@ -7,42 +7,47 @@ import Animated, {
   type SharedValue,
   useAnimatedStyle
 } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useShoplyTheme } from "@shoply/design-system";
 
 interface AdaptiveStickyHeaderProps {
   children: ReactNode;
-  scrollY: SharedValue<number>;
+  includeTopInset?: boolean;
+  scrollY?: SharedValue<number>;
   style?: StyleProp<ViewStyle>;
 }
 
-export function AdaptiveStickyHeader({ children, scrollY, style }: AdaptiveStickyHeaderProps) {
+export function AdaptiveStickyHeader({
+  children,
+  includeTopInset = false,
+  scrollY,
+  style
+}: AdaptiveStickyHeaderProps) {
   const theme = useShoplyTheme();
-  const surfaceStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(scrollY.value, [0, 18, 76], [0, 0.56, 0.98], Extrapolation.CLAMP)
-  }));
-  const contentStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(scrollY.value, [0, 26, 72], [1, 0.76, 1], Extrapolation.CLAMP),
-    transform: [
-      {
-        scale: interpolate(scrollY.value, [0, 26, 72], [1, 0.985, 1], Extrapolation.CLAMP)
-      }
-    ]
-  }));
+  const insets = useSafeAreaInsets();
+  const contentStyle = useAnimatedStyle(() => {
+    if (!scrollY) return { opacity: 1, transform: [{ scale: 1 }] };
+    return {
+      opacity: interpolate(scrollY.value, [0, 26, 72], [1, 0.76, 1], Extrapolation.CLAMP),
+      transform: [
+        {
+          scale: interpolate(scrollY.value, [0, 26, 72], [1, 0.985, 1], Extrapolation.CLAMP)
+        }
+      ]
+    };
+  }, [scrollY]);
 
   return (
-    <Animated.View style={[styles.root, style]}>
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          StyleSheet.absoluteFill,
-          styles.surface,
-          {
-            backgroundColor: theme.semantic.color.background,
-            borderBottomColor: theme.semantic.color.border
-          },
-          surfaceStyle
-        ]}
-      />
+    <Animated.View
+      style={[
+        styles.root,
+        {
+          backgroundColor: theme.semantic.color.background,
+          paddingTop: includeTopInset ? insets.top : 0
+        },
+        style
+      ]}
+    >
       <Animated.View style={contentStyle}>{children}</Animated.View>
     </Animated.View>
   );
@@ -51,8 +56,5 @@ export function AdaptiveStickyHeader({ children, scrollY, style }: AdaptiveStick
 const styles = StyleSheet.create({
   root: {
     zIndex: 20
-  },
-  surface: {
-    borderBottomWidth: StyleSheet.hairlineWidth
   }
 });

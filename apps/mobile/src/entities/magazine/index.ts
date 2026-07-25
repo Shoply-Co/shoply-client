@@ -1,21 +1,17 @@
 export {
   magazineKeys,
   useCustomMagazineSources,
-  useDiscoverMagazines,
-  useMagazineGenerationJob,
   useMagazineIssue,
   useMyMagazines,
-  usePublicProfileMagazines,
-  useSubscribedMagazines
+  usePublicProfileMagazines
 } from "./api/magazine-queries";
 export { isMagazineGeneratingStatus } from "./model/status";
+export { SelectionPrivacyBadge } from "./ui/selection-privacy-badge";
 export type {
   MagazineDeal,
-  MagazineCustomSource,
   MagazineEditorialBlock,
   MagazineIssue,
   MagazineItem,
-  MagazineItemFacts,
   MagazineLayout,
   MagazineSection,
   MagazineSummary

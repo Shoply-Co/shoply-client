@@ -1,0 +1,26 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "workspaces": {
+    "apps/mobile": {
+      "entry": [
+        "app/**/*.{ts,tsx}",
+        "src/**/*.test.{ts,tsx}",
+        "babel.config.js"
+      ],
+      "project": [
+        "app/**/*.{ts,tsx}",
+        "src/**/*.{ts,tsx}",
+        "*.{js,ts}",
+        "!src/shared/api/generated/**"
+      ],
+      "ignoreDependencies": ["babel-preset-expo", "expo-system-ui"]
+    },
+    "packages/design-system": {
+      "entry": [
+        ".storybook/**/*.{js,ts,tsx}",
+        "storybook/**/*.{js,ts,tsx}"
+      ],
+      "project": ["src/**/*.{ts,tsx}", ".storybook/**/*.{js,ts,tsx}", "storybook/**/*.{js,ts,tsx}"]
+    }
+  }
+}

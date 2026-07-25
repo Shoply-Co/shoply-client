@@ -45,5 +45,3 @@ export const OAUTH_REDIRECT_URI = process.env.EXPO_PUBLIC_OAUTH_REDIRECT_URI?.tr
 export const APP_ENV = process.env.EXPO_PUBLIC_APP_ENV?.trim() || "development";
 
 export const RELEASE_PROFILE = process.env.EXPO_PUBLIC_RELEASE_PROFILE?.trim() || APP_ENV;
-
-export const SHOPLY_EXTERNAL_HOST_ALLOWLIST = ["naver.com", "coupang.com", "oliveyoung.co.kr"];

@@ -1,0 +1,1 @@
+export { ProfileAvatarFallback } from "./ui";

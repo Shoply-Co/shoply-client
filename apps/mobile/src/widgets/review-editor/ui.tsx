@@ -6,8 +6,9 @@ import {
   useMicrophonePermissions
 } from "expo-camera";
 import * as ImagePicker from "expo-image-picker";
-import { router, useFocusEffect } from "expo-router";
+import { router, useFocusEffect, useIsFocused } from "expo-router";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ChevronLeft,
   ChevronRight,
@@ -29,6 +30,7 @@ import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  Keyboard,
   KeyboardAvoidingView,
   LayoutChangeEvent,
   Modal,
@@ -38,8 +40,8 @@ import {
   StatusBar as NativeStatusBar,
   StyleSheet,
   TextInput,
-  TextInputProps,
-  View
+  View,
+  useWindowDimensions
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { captureRef } from "react-native-view-shot";
@@ -51,30 +53,50 @@ import {
   useShoplyTheme
 } from "@shoply/design-system";
 import { Controller, useForm, useWatch, type Control, type FieldErrors } from "react-hook-form";
-import { z } from "zod";
 import { useSession } from "@/app/providers/session-provider";
 import {
   findBrandCandidates,
   findMerchantCandidates,
+  searchExistingBrands,
+  searchExistingMerchantSites,
   useReviewCategoryTree,
   type CategoryOption
 } from "@/entities/catalog";
-import { getStickerArtworkGeometry } from "@/entities/review";
+import {
+  artworkLabelMetrics,
+  getStickerArtworkGeometry,
+  isShoplyStickerArtworkVariant,
+  ShoplyStickerArtwork,
+  syncReviewPurchaseVerificationQueries,
+  textStickerBackdropColor,
+  textStickerLabelWidth
+} from "@/entities/review";
 import {
   addDirectPurchaseLink,
   attachReviewMedia,
   attachPurchaseProof,
+  createDeduplicatedDirectPurchaseOfferResolver,
   createReviewDraft,
   DraftMediaInput,
   DraftDirectPurchaseLink,
+  REVIEW_VIDEO_MAX_DURATION_MS,
+  REVIEW_VIDEO_MAX_DURATION_SECONDS,
+  REVIEW_VIDEO_SOURCE_MAX_DURATION_MS,
+  REVIEW_VIDEO_SOURCE_MAX_DURATION_SECONDS,
+  normalizeReviewPurchaseUrl,
+  invalidatePublishedReviewQueries,
+  reviewVideoClipStartSeconds,
+  reviewVideoSourceDurationAllowed,
   resolveBrandIdentity,
-  resolveDirectPurchaseOffer,
   resolveMerchantIdentity,
+  resolveReviewMediaAssetUploadMetadata,
   resolveReviewProduct,
+  reviewProductIdentityName,
   requestReviewPublish,
   uploadReviewStickerImage
 } from "@/features/review-create";
 import { captureActionEventsQuietly } from "@/features/event-capture";
+import { ApiError, userFacingErrorMessage } from "@/shared/api/errors";
 import type {
   BrandIdentityCandidate,
   MerchantIdentityCandidate
@@ -86,14 +108,37 @@ import Animated, {
   FadeIn,
   FadeInDown,
   FadeInUp,
+  FadeOutDown,
+  ReduceMotion,
   useAnimatedScrollHandler,
-  useAnimatedStyle,
-  useSharedValue,
-  withSpring
+  useSharedValue
 } from "react-native-reanimated";
 import Svg, { Circle, G, Path, Polygon, Rect, Text as SvgText } from "react-native-svg";
+import {
+  disclosureOptions,
+  getReviewDetailsFieldVisibility,
+  getReviewDetailsProgress,
+  initialReviewDetailsFormValues,
+  parsePurchasePrice,
+  reviewDetailsFormSchema,
+  type ReviewDisclosureValue,
+  type ReviewDetailsFormValues
+} from "./model/review-details-form";
+import { getReviewBodyGuideContent } from "./model/review-body-guide";
+import { centeredControlLeft } from "./model/centered-controls";
+import { attachReviewLinksConcurrently } from "./model/review-link-attachments";
+import { isReviewMediaReadyForDetails } from "./model/media-readiness";
+import { shouldShowCameraControls } from "./model/media-controls";
+import { prepareReviewMediaSequentially } from "./model/media-upload-preparation";
+import {
+  resolveReviewSubmissionDependencies,
+  ReviewSubmissionDependencyError
+} from "./model/review-submission-dependencies";
+import { ReviewBodyGuideSheet } from "./ui/review-body-guide-sheet";
+import { ReviewField as Field, ReviewFieldError as FieldError } from "./ui/review-field";
 
 type CreateStep = "media" | "details";
+type ReviewSubmissionStage = "merchant" | "product" | "draft" | "media" | "link" | "publish";
 type StickerType = DraftDirectPurchaseLink["stickerType"];
 type StickerArtworkVariant = Exclude<
   NonNullable<DraftDirectPurchaseLink["visualVariant"]>,
@@ -104,6 +149,7 @@ interface PendingStickerLink {
   stickerType: StickerType;
   label: string;
   assetUri?: string;
+  assetFile?: Blob | null;
   assetFileName?: string | null;
   assetMimeType?: string | null;
   widthRatio?: number;
@@ -125,10 +171,14 @@ interface StickerTrayOption {
 interface DraftReviewMedia {
   id: string;
   uri: string;
+  file?: Blob | null;
   mediaType: "image" | "video";
   fileName?: string | null;
   mimeType?: string | null;
+  width?: number | null;
+  height?: number | null;
   durationMs?: number | null;
+  trimStartMs?: number | null;
   trimDurationMs?: number | null;
   mutedByDefault: boolean;
   links: DraftDirectPurchaseLink[];
@@ -151,38 +201,6 @@ type IdentityKind = "brand" | "merchant";
 type SelectedIdentity = { id: string; name: string };
 type IdentityCandidate = BrandIdentityCandidate | MerchantIdentityCandidate;
 
-const reviewDisclosureValues = ["none", "affiliate", "paid_sponsorship", "gifted"] as const;
-type ReviewDisclosureValue = (typeof reviewDisclosureValues)[number];
-
-const disclosureOptions: Array<{ label: string; value: ReviewDisclosureValue }> = [
-  { label: "해당 없음", value: "none" },
-  { label: "제휴 링크", value: "affiliate" },
-  { label: "협찬/광고", value: "paid_sponsorship" },
-  { label: "제공받은 상품", value: "gifted" }
-] as const;
-
-const reviewDetailsFormSchema = z.object({
-  title: z
-    .string()
-    .trim()
-    .min(2, "리뷰 제목은 2자 이상 입력해주세요.")
-    .max(160, "리뷰 제목은 160자 이하로 입력해주세요."),
-  purchasePrice: z
-    .string()
-    .trim()
-    .min(1, "구매금액을 입력해주세요.")
-    .refine((value) => parsePurchasePrice(value) > 0, "구매금액은 0원보다 큰 숫자로 입력해주세요."),
-  categoryId: z.string().trim().min(1, "카테고리를 선택해주세요."),
-  body: z
-    .string()
-    .trim()
-    .min(10, "사용 경험을 10자 이상 적어주세요.")
-    .max(20_000, "상세 내용은 20,000자 이하로 입력해주세요."),
-  disclosure: z.enum(reviewDisclosureValues),
-  disclosureConfirmed: z.boolean().refine((value) => value, "광고·협찬 여부를 선택해주세요.")
-});
-
-type ReviewDetailsFormValues = z.infer<typeof reviewDetailsFormSchema>;
 const postPublishProofImageLimit = 5;
 
 type StickerTrayMode = "menu" | "button" | "sticker" | "emoji" | "text";
@@ -199,6 +217,24 @@ const buttonStickerPresets = [
 ] as const;
 
 const cutoutStickerPresets = [
+  {
+    label: "SHOPLY MOMENT",
+    widthRatio: 0.24,
+    heightRatio: 0.16,
+    visualVariant: "shoply_stamp"
+  },
+  {
+    label: "쇼플리 리뷰",
+    widthRatio: 0.34,
+    heightRatio: 0.095,
+    visualVariant: "shoply_ticket"
+  },
+  {
+    label: "취향 발견",
+    widthRatio: 0.32,
+    heightRatio: 0.095,
+    visualVariant: "shoply_tag"
+  },
   { label: "", widthRatio: 0.16, heightRatio: 0.16, visualVariant: "spark" },
   { label: "PICK", widthRatio: 0.2, heightRatio: 0.074, visualVariant: "arrow" },
   { label: "써봤어요", widthRatio: 0.25, heightRatio: 0.074, visualVariant: "burst" },
@@ -276,16 +312,21 @@ const captureOutputSize = {
   width: 1080,
   height: 1350
 } as const;
+const mediaBottomHorizontalInset = 10;
+const captureButtonSize = 60;
 const reviewMediaLimit = 5;
 const identitySelectionLimit = 5;
-const reviewVideoMaxDurationSeconds = 20;
-const reviewVideoMaxDurationMs = reviewVideoMaxDurationSeconds * 1000;
+const identitySearchDebounceMs = 80;
+const reviewSubmissionStageLabels: Record<ReviewSubmissionStage, string> = {
+  merchant: "구매처 확인",
+  product: "상품 확인",
+  draft: "리뷰 초안 생성",
+  media: "미디어 업로드",
+  link: "상품 링크 연결",
+  publish: "게시 요청"
+};
 
 const initialLinks: DraftDirectPurchaseLink[] = [];
-
-function parsePurchasePrice(value?: string) {
-  return Number((value ?? "").replace(/[^\d]/g, "")) || 0;
-}
 
 function normalizeIdentityInput(value: string) {
   return value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
@@ -316,10 +357,14 @@ function identityCandidateEntity(candidate: IdentityCandidate) {
 
 function createDraftMedia(input: {
   uri: string;
+  file?: Blob | null;
   mediaType: "image" | "video";
   fileName?: string | null;
   mimeType?: string | null;
+  width?: number | null;
+  height?: number | null;
   durationMs?: number | null;
+  trimStartMs?: number | null;
   trimDurationMs?: number | null;
   mutedByDefault?: boolean;
   source: DraftReviewMedia["source"];
@@ -327,10 +372,14 @@ function createDraftMedia(input: {
   return {
     id: `media-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     uri: input.uri,
+    file: input.file,
     mediaType: input.mediaType,
     fileName: input.fileName,
     mimeType: input.mimeType,
+    width: input.width ?? null,
+    height: input.height ?? null,
     durationMs: input.durationMs ?? null,
+    trimStartMs: input.trimStartMs ?? null,
     trimDurationMs: input.trimDurationMs ?? null,
     mutedByDefault: input.mediaType === "video" ? input.mutedByDefault !== false : true,
     source: input.source,
@@ -344,15 +393,19 @@ function createDraftMediaFromAsset(
   source: DraftReviewMedia["source"],
   index: number
 ) {
-  const mediaType = asset.type === "video" ? "video" : "image";
-  const durationMs = mediaType === "video" ? (asset.duration ?? null) : null;
+  const metadata = resolveReviewMediaAssetUploadMetadata(asset, `${source}-${index + 1}`);
+  const durationMs = metadata.mediaType === "video" ? (asset.duration ?? null) : null;
   return createDraftMedia({
     uri: asset.uri,
-    mediaType,
-    fileName: asset.fileName ?? `${source}-${index + 1}.${mediaType === "video" ? "mp4" : "jpg"}`,
-    mimeType: asset.mimeType ?? (mediaType === "video" ? "video/mp4" : "image/jpeg"),
+    file: asset.file ?? null,
+    mediaType: metadata.mediaType,
+    fileName: metadata.fileName,
+    mimeType: metadata.mimeType,
+    width: asset.width,
+    height: asset.height,
     durationMs,
-    trimDurationMs: mediaType === "video" ? reviewVideoMaxDurationMs : null,
+    trimStartMs: metadata.mediaType === "video" ? 0 : null,
+    trimDurationMs: metadata.mediaType === "video" ? REVIEW_VIDEO_MAX_DURATION_MS : null,
     source
   });
 }
@@ -363,19 +416,10 @@ function waitForCaptureLayout() {
   });
 }
 
-function isDefaultMediaTransform(transform: MediaCanvasTransform) {
-  return (
-    Math.abs(transform.scale - 1) < 0.01 &&
-    Math.abs(transform.translateXRatio) < 0.002 &&
-    Math.abs(transform.translateYRatio) < 0.002
-  );
-}
-
 function mediaNeedsImageCapture(mediaItem: DraftReviewMedia) {
-  return (
-    mediaItem.mediaType === "image" &&
-    (!isDefaultMediaTransform(mediaItem.transform) || mediaItem.links.some(isDecorativeSticker))
-  );
+  // The editor is a canonical 4:5 image canvas. Always upload that exact crop so the
+  // normalized sticker frame in review detail is identical to the frame used here.
+  return mediaItem.mediaType === "image";
 }
 
 function isEmojiSticker(sticker: {
@@ -423,13 +467,28 @@ function stickerHasEnteredUrl(link: Pick<DraftDirectPurchaseLink, "url">) {
 }
 
 function stickerHasValidPurchaseUrl(link: Pick<DraftDirectPurchaseLink, "url">) {
-  return /^https?:\/\//i.test(stickerUrlValue(link));
+  return normalizeReviewPurchaseUrl(stickerUrlValue(link)) !== null;
 }
 
 function stickerNeedsUrlFix(link: DraftDirectPurchaseLink) {
   return requiresPurchaseUrl(link) || stickerHasEnteredUrl(link)
     ? !stickerHasValidPurchaseUrl(link)
     : false;
+}
+
+function reviewSubmissionFailureMessage(stage: ReviewSubmissionStage, error: unknown) {
+  const detail = userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.");
+  return `${reviewSubmissionStageLabels[stage]} 단계에서 처리하지 못했어요.\n${detail}`;
+}
+
+function reviewSubmissionFailurePayload(stage: ReviewSubmissionStage, error: unknown) {
+  if (!(error instanceof ApiError)) return { stage };
+  return {
+    stage,
+    code: error.code,
+    status: error.status,
+    ...(error.requestId ? { requestId: error.requestId } : {})
+  };
 }
 
 function isTextSticker(link: DraftDirectPurchaseLink) {
@@ -476,144 +535,17 @@ function textStickerSizePatch(
   };
 }
 
-function textStickerLabelWidth(label: string, fontSizePx: number) {
-  return Array.from(label.trim() || "Aa").reduce((total, character) => {
-    if (character === " ") return total + fontSizePx * 0.36;
-    return total + fontSizePx * (character.charCodeAt(0) > 127 ? 0.92 : 0.58);
-  }, 0);
-}
-
 function flattenCategoryOptions(categories: CategoryOption[]) {
   return categories.flatMap((category) => [category, ...(category.children ?? [])]);
 }
 
-function getReviewBodyPlaceholder(category?: CategoryOption | null) {
-  const categoryGroup = category?.slug.split("-")[0];
-
-  switch (categoryGroup) {
-    case "fashion":
-      return "평소 사이즈와 구매 사이즈, 핏·착용감, 소재감과 아쉬운 점을 알려주세요.";
-    case "beauty":
-      return "피부·헤어 타입과 사용감, 느낀 효과, 자극 여부와 아쉬운 점을 알려주세요.";
-    case "life":
-      return "사용한 공간과 기간, 크기·내구성·편의성, 아쉬운 점을 알려주세요.";
-    case "digital":
-      return "사용 환경과 기간, 성능·배터리·호환성, 아쉬운 점을 알려주세요.";
-    case "food":
-      return "맛과 식감, 양·신선도·조리 편의, 재구매 의사를 알려주세요.";
-    case "kids":
-      return "아이 연령과 사용 환경, 안전성·편의성·내구성, 아쉬운 점을 알려주세요.";
-    case "pet":
-      return "반려동물 종류와 나이, 기호성·사용성·안전성, 아쉬운 점을 알려주세요.";
-    default:
-      return "직접 사용한 기간과 장점, 아쉬운 점을 구체적으로 알려주세요.";
-  }
-}
-
-function getReviewBodyGuide(category?: CategoryOption | null) {
-  const categoryGroup = category?.slug.split("-")[0];
-
-  switch (categoryGroup) {
-    case "fashion":
-      return [
-        "키·몸무게(선택), 평소 사이즈와 구매 사이즈",
-        "기장·품·허리 등 실제 핏과 움직일 때 착용감",
-        "소재 두께·비침·신축성, 계절감과 아쉬운 점"
-      ];
-    case "beauty":
-      return [
-        "피부·두피·모발 타입과 사용 기간",
-        "발림성·향·흡수감, 사용 전후 느낀 변화",
-        "자극 여부, 잘 맞을 것 같은 대상과 아쉬운 점"
-      ];
-    case "life":
-      return [
-        "사용한 공간·환경과 사용 기간",
-        "크기·설치·세척·보관 등 실제 편의성",
-        "내구성, 만족한 점과 개선됐으면 하는 점"
-      ];
-    case "digital":
-      return [
-        "사용 기기·환경과 사용 기간",
-        "속도·화질·음질·배터리·호환성",
-        "발열·휴대성, 만족한 점과 아쉬운 점"
-      ];
-    case "food":
-      return [
-        "맛·향·식감과 1회 섭취량",
-        "신선도·포장·보관 또는 조리 편의",
-        "가격 대비 만족도와 재구매 의사"
-      ];
-    case "kids":
-      return [
-        "아이 연령대와 사용 기간·환경",
-        "사이즈·조작·세척 등 보호자 편의",
-        "안전성·내구성, 아이 반응과 아쉬운 점"
-      ];
-    case "pet":
-      return [
-        "반려동물 종류·나이·체형",
-        "기호성·적응 과정과 실제 사용 환경",
-        "안전성·관리 편의, 아쉬운 점과 재구매 의사"
-      ];
-    default:
-      return [
-        "얼마나, 어떤 환경에서 사용했는지",
-        "가장 만족한 점과 실제로 불편했던 점",
-        "어떤 사람에게 추천하는지와 재구매 의사"
-      ];
-  }
-}
-
-function getReviewBodyKeywords(category?: CategoryOption | null) {
-  const categoryGroup = category?.slug.split("-")[0];
-
-  switch (categoryGroup) {
-    case "fashion":
-      return ["사이즈", "핏·착용감", "소재", "아쉬운 점"];
-    case "beauty":
-      return ["피부·헤어 타입", "사용감", "변화", "자극 여부"];
-    case "life":
-      return ["사용 환경", "편의성", "내구성", "아쉬운 점"];
-    case "digital":
-      return ["사용 환경", "성능", "배터리", "호환성"];
-    case "food":
-      return ["맛·식감", "양", "신선도", "재구매 의사"];
-    case "kids":
-      return ["아이 연령", "사용 환경", "안전성", "내구성"];
-    case "pet":
-      return ["반려동물 정보", "기호성", "안전성", "재구매 의사"];
-    default:
-      return ["사용 기간", "사용 환경", "장점", "아쉬운 점"];
-  }
-}
-
-function getReviewBodyExample(category?: CategoryOption | null) {
-  const categoryGroup = category?.slug.split("-")[0];
-
-  switch (categoryGroup) {
-    case "fashion":
-      return "키 160cm, 몸무게 50kg대이고 평소 55 사이즈를 입어요. M을 구매했는데 허리는 편하게 맞고 기장은 발목까지 와서 운동화와 잘 어울렸어요. 소재가 가볍고 신축성이 좋아 오래 걸어도 편했지만, 밝은 색은 비침이 조금 있어요.";
-    case "beauty":
-      return "건성 피부에 3주 동안 저녁마다 사용했어요. 발림성이 가볍고 흡수가 빨라 끈적임이 적었고, 다음 날 당김도 덜했어요. 향은 은은했지만 민감한 날에는 볼 주변이 조금 따끔했어요.";
-    case "life":
-      return "작은 주방에서 한 달 정도 매일 사용했어요. 설치가 간단하고 세척할 부품이 적어 관리하기 편했어요. 크기 대비 수납력도 만족스럽지만, 무거운 물건을 넣으면 서랍이 조금 뻑뻑해요.";
-    case "digital":
-      return "출퇴근과 카페 작업에 한 달 동안 사용했어요. 연결이 빠르고 배터리는 제 사용 기준 이틀 정도 갔어요. 휴대성과 음질은 만족스럽지만, 장시간 착용하면 귀가 조금 답답했어요.";
-    case "food":
-      return "배송받은 날 바로 먹어봤어요. 단맛이 과하지 않고 식감이 촉촉했으며 포장도 깔끔했어요. 한 팩 양은 간식으로 적당하지만 가격은 조금 높은 편이라 할인할 때 재구매하려고 해요.";
-    case "kids":
-      return "두 돌 아이가 2주 동안 집에서 사용했어요. 모서리가 둥글고 조작이 단순해 아이가 금방 익숙해졌어요. 세척도 편했지만 부피가 커서 보관 공간은 미리 확인하는 게 좋아요.";
-    case "pet":
-      return "세 살 소형견에게 2주 동안 급여했어요. 처음부터 거부감 없이 잘 먹었고 소분 포장이라 보관하기 편했어요. 다만 알갱이가 조금 커서 작은 아이에게는 잘라 주는 게 좋을 것 같아요.";
-    default:
-      return "한 달 동안 출퇴근할 때 거의 매일 사용했어요. 사용법이 간단하고 기대했던 기능은 충분히 만족스러웠어요. 다만 오래 사용하면 조금 무겁게 느껴졌고, 이 점을 제외하면 비슷한 용도로 찾는 분께 추천하고 싶어요.";
-  }
-}
-
 export function ReviewEditor() {
   const theme = useShoplyTheme();
+  const queryClient = useQueryClient();
   const insets = useSafeAreaInsets();
+  const screenIsFocused = useIsFocused();
+  const wasScreenFocusedRef = useRef(false);
+  const createSessionVersionRef = useRef(0);
   const detailsScrollY = useSharedValue(0);
   const detailsScrollHandler = useAnimatedScrollHandler((event) => {
     detailsScrollY.value = event.contentOffset.y;
@@ -621,6 +553,8 @@ export function ReviewEditor() {
   const { user } = useSession();
   const cameraRef = useRef<CameraView>(null);
   const recordingStartedAtRef = useRef<number | null>(null);
+  const activeVideoPlaybackStopRef = useRef<(() => void) | null>(null);
+  const rejectedVideoIdsRef = useRef(new Set<string>());
   const transformCaptureRef = useRef<View>(null);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [microphonePermission, requestMicrophonePermission] = useMicrophonePermissions();
@@ -651,14 +585,7 @@ export function ReviewEditor() {
     formState: { errors, isValid }
   } = useForm<ReviewDetailsFormValues>({
     resolver: zodResolver(reviewDetailsFormSchema),
-    defaultValues: {
-      title: "",
-      purchasePrice: "",
-      categoryId: "",
-      body: "",
-      disclosure: "none",
-      disclosureConfirmed: false
-    },
+    defaultValues: initialReviewDetailsFormValues,
     mode: "onChange",
     reValidateMode: "onChange"
   });
@@ -694,15 +621,127 @@ export function ReviewEditor() {
     [categoryId, flatCategoryOptions]
   );
   const purchaseLinks = allLinks.filter(isPurchaseLinkSticker);
+  const hasPublishableLink = purchaseLinks.length > 0;
   const invalidStickerLinks = allLinks.filter(stickerNeedsUrlFix);
   const stickerLinksReady = invalidStickerLinks.length === 0;
-  const canSubmitDetails = isValid && stickerLinksReady && !submitting;
+  const mediaReadyForDetails =
+    isReviewMediaReadyForDetails(
+      mediaItems.map((item) => ({
+        mediaType: item.mediaType,
+        stickerCount: item.links.length
+      }))
+    ) &&
+    hasPublishableLink &&
+    stickerLinksReady;
+  const hasRequiredIdentities = selectedBrands.length > 0 && selectedMerchantSites.length > 0;
+  const canSubmitDetails =
+    isValid && hasRequiredIdentities && hasPublishableLink && stickerLinksReady && !submitting;
   const sheetSticker = pendingSticker ?? editingLink;
   const sheetRequiresUrl = sheetSticker ? requiresPurchaseUrl(sheetSticker) : false;
   const sheetShowsUrlField = sheetSticker ? stickerSupportsUrlInput(sheetSticker) : false;
   const sheetIsText = sheetSticker?.stickerType === "text";
   const sheetIsEmoji = sheetSticker ? isEmojiSticker(sheetSticker) : false;
   const sheetIsUploadedImage = sheetSticker?.stickerType === "uploaded_image";
+
+  useEffect(() => {
+    setValue("brandIds", uniqueIdentityIds(selectedBrands), {
+      shouldDirty: selectedBrands.length > 0,
+      shouldValidate: selectedBrands.length > 0
+    });
+  }, [selectedBrands, setValue]);
+
+  useEffect(() => {
+    setValue("merchantSiteIds", uniqueIdentityIds(selectedMerchantSites), {
+      shouldDirty: selectedMerchantSites.length > 0,
+      shouldValidate: selectedMerchantSites.length > 0
+    });
+  }, [selectedMerchantSites, setValue]);
+
+  const registerActiveVideoPlaybackStop = useCallback((stop: (() => void) | null) => {
+    activeVideoPlaybackStopRef.current = stop;
+  }, []);
+
+  const stopActiveVideoPlayback = useCallback(() => {
+    activeVideoPlaybackStopRef.current?.();
+    activeVideoPlaybackStopRef.current = null;
+  }, []);
+
+  const updateActiveVideoDuration = useCallback(
+    (durationSeconds: number) => {
+      if (!activeMediaId || !Number.isFinite(durationSeconds) || durationSeconds <= 0) return;
+      const durationMs = Math.round(durationSeconds * 1000);
+      if (!reviewVideoSourceDurationAllowed(durationMs)) {
+        if (rejectedVideoIdsRef.current.has(activeMediaId)) return;
+        rejectedVideoIdsRef.current.add(activeMediaId);
+        stopActiveVideoPlayback();
+        setMediaItems((items) => items.filter((item) => item.id !== activeMediaId));
+        setActiveMediaId(null);
+        setCameraMode(true);
+        Alert.alert(
+          "영상은 최대 1분 30초",
+          "1분 30초 이하 영상을 선택한 뒤 30초 구간을 골라주세요."
+        );
+        return;
+      }
+      setMediaItems((items) =>
+        items.map((item) =>
+          item.id === activeMediaId && item.mediaType === "video"
+            ? {
+                ...item,
+                durationMs,
+                trimStartMs:
+                  reviewVideoClipStartSeconds((item.trimStartMs ?? 0) / 1000, durationSeconds) *
+                  1000,
+                trimDurationMs: REVIEW_VIDEO_MAX_DURATION_MS
+              }
+            : item
+        )
+      );
+    },
+    [activeMediaId, stopActiveVideoPlayback]
+  );
+
+  const updateActiveVideoDimensions = useCallback(
+    (width: number, height: number) => {
+      if (
+        !activeMediaId ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        width <= 0 ||
+        height <= 0
+      ) {
+        return;
+      }
+      setMediaItems((items) =>
+        items.map((item) =>
+          item.id === activeMediaId && item.mediaType === "video"
+            ? item.width && item.height
+              ? item
+              : { ...item, width, height }
+            : item
+        )
+      );
+    },
+    [activeMediaId]
+  );
+
+  const updateActiveVideoClipStart = useCallback(
+    (startSeconds: number) => {
+      if (!activeMediaId) return;
+      setMediaItems((items) =>
+        items.map((item) => {
+          if (item.id !== activeMediaId || item.mediaType !== "video") return item;
+          const sourceDurationSeconds = Math.max(0, (item.durationMs ?? 0) / 1000);
+          return {
+            ...item,
+            trimStartMs: reviewVideoClipStartSeconds(startSeconds, sourceDurationSeconds) * 1000,
+            trimDurationMs: REVIEW_VIDEO_MAX_DURATION_MS
+          };
+        })
+      );
+    },
+    [activeMediaId]
+  );
 
   const addSelectedIdentity = (kind: IdentityKind, identity: SelectedIdentity) => {
     const setter = kind === "brand" ? setSelectedBrands : setSelectedMerchantSites;
@@ -724,21 +763,21 @@ export function ReviewEditor() {
 
   const addDirectIdentity = async (kind: IdentityKind, rawName: string) => {
     const inputName = rawName.trim();
-    if (!inputName) return;
+    if (!inputName) return false;
     const selected = kind === "brand" ? selectedBrands : selectedMerchantSites;
     if (
       selected.some(
         (item) => normalizeIdentityInput(item.name) === normalizeIdentityInput(inputName)
       )
     ) {
-      return;
+      return false;
     }
     if (selected.length >= identitySelectionLimit) {
       Alert.alert(
         `${kind === "brand" ? "브랜드" : "구매처"}는 최대 5개`,
         `등록한 항목을 하나 삭제한 뒤 추가해주세요.`
       );
-      return;
+      return false;
     }
     try {
       const entity =
@@ -747,11 +786,13 @@ export function ReviewEditor() {
           : await resolveMerchantIdentity({ name: inputName, createNew: true });
       addSelectedIdentity(kind, { id: entity.id, name: entity.name });
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      return true;
     } catch (error) {
       Alert.alert(
         `${kind === "brand" ? "브랜드" : "구매처"} 등록 실패`,
         error instanceof Error ? error.message : "잠시 후 다시 시도해주세요."
       );
+      return false;
     }
   };
 
@@ -761,8 +802,9 @@ export function ReviewEditor() {
   };
 
   const syncMerchantFromLink = (linkId: string, url: string) => {
-    if (!url) return;
-    void resolveMerchantIdentity({ url })
+    const normalizedUrl = normalizeReviewPurchaseUrl(url);
+    if (!normalizedUrl) return;
+    void resolveMerchantIdentity({ url: normalizedUrl })
       .then((merchant) => {
         addSelectedIdentity("merchant", { id: merchant.id, name: merchant.name });
         setMediaItems((items) =>
@@ -772,6 +814,7 @@ export function ReviewEditor() {
               link.id === linkId
                 ? {
                     ...link,
+                    url: normalizedUrl,
                     merchantSiteId: merchant.id,
                     merchantName: merchant.name
                   }
@@ -828,7 +871,56 @@ export function ReviewEditor() {
     void requestCameraPermission();
   }, [cameraPermissionPrompted, mediaItems.length, requestCameraPermission, step]);
 
+  useEffect(() => {
+    const leftReviewCreate = wasScreenFocusedRef.current && !screenIsFocused;
+    wasScreenFocusedRef.current = screenIsFocused;
+    if (!leftReviewCreate) return;
+
+    createSessionVersionRef.current += 1;
+    try {
+      cameraRef.current?.stopRecording();
+    } catch {
+      // The camera may already be unavailable after the route loses focus.
+    }
+    stopActiveVideoPlayback();
+    rejectedVideoIdsRef.current.clear();
+    // Tab screens can keep CameraView mounted while blurred. Clear only the draft media and its
+    // transient editor state so camera readiness, capture mode, and entered details survive.
+    setStep("media");
+    setMediaItems([]);
+    setActiveMediaId(null);
+    setCameraMode(false);
+    setTransformCaptureMedia(null);
+    setCapturing(false);
+    setRecordingVideo(false);
+    recordingStartedAtRef.current = null;
+    setPublishedReview(null);
+    setSubmittingPurchaseProof(false);
+    setSelectedLinkId(null);
+    setStickerTrayMode(null);
+    setPendingSticker(null);
+    setPendingLabel("");
+    setPendingUrl("");
+    setPendingTextColor(defaultTextStickerColor);
+    setPendingTextFontSizePx(defaultTextStickerFontSizePx);
+    setEditingLinkId(null);
+    setEditingLabel("");
+    setEditingUrl("");
+    setEditingTextColor(defaultTextStickerColor);
+    setEditingTextFontSizePx(defaultTextStickerFontSizePx);
+    setSubmitting(false);
+    detailsScrollY.value = 0;
+  }, [detailsScrollY, screenIsFocused, stopActiveVideoPlayback]);
+
+  useEffect(
+    () => () => {
+      createSessionVersionRef.current += 1;
+    },
+    []
+  );
+
   const pickMedia = async () => {
+    const sessionVersion = createSessionVersionRef.current;
     const availableSlots = Math.max(0, reviewMediaLimit - mediaItems.length);
     if (!availableSlots) {
       Alert.alert("미디어는 최대 5개", "등록할 미디어를 하나 삭제한 뒤 추가해주세요.");
@@ -836,6 +928,7 @@ export function ReviewEditor() {
     }
 
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (sessionVersion !== createSessionVersionRef.current) return;
     if (!permission.granted) {
       Alert.alert(
         "미디어 접근 권한 필요",
@@ -850,13 +943,29 @@ export function ReviewEditor() {
       allowsMultipleSelection: true,
       orderedSelection: true,
       selectionLimit: availableSlots,
-      videoMaxDuration: reviewVideoMaxDurationSeconds
+      videoMaxDuration: REVIEW_VIDEO_SOURCE_MAX_DURATION_SECONDS
     });
+    if (sessionVersion !== createSessionVersionRef.current) return;
 
     if (!result.canceled) {
-      const nextItems = result.assets
+      const resolvedAssets = result.assets.map((asset, index) => ({
+        asset,
+        metadata: resolveReviewMediaAssetUploadMetadata(asset, `gallery-${index + 1}`)
+      }));
+      const rejectedVideos = resolvedAssets.filter(
+        ({ asset, metadata }) =>
+          metadata.mediaType === "video" && !reviewVideoSourceDurationAllowed(asset.duration)
+      );
+      const nextItems = resolvedAssets
+        .filter(
+          ({ asset, metadata }) =>
+            metadata.mediaType !== "video" || reviewVideoSourceDurationAllowed(asset.duration)
+        )
         .slice(0, availableSlots)
-        .map((asset, index) => createDraftMediaFromAsset(asset, "gallery", index));
+        .map(({ asset }, index) => createDraftMediaFromAsset(asset, "gallery", index));
+      if (rejectedVideos.length) {
+        Alert.alert("긴 영상은 제외했어요", "리뷰 영상은 최대 1분 30초까지 불러올 수 있어요.");
+      }
       setMediaItems((items) => {
         const availableSlots = Math.max(0, reviewMediaLimit - items.length);
         return [...items, ...nextItems.slice(0, availableSlots)];
@@ -864,6 +973,8 @@ export function ReviewEditor() {
       if (nextItems[0]) {
         setActiveMediaId(nextItems[0].id);
         setCameraMode(false);
+        setSelectedLinkId(null);
+        setStickerTrayMode("menu");
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       }
     }
@@ -871,7 +982,7 @@ export function ReviewEditor() {
 
   const openPublishedReview = (reviewId: string) => {
     setPublishedReview(null);
-    router.push({
+    router.replace({
       pathname: "/review/[reviewId]",
       params: { reviewId }
     });
@@ -904,10 +1015,11 @@ export function ReviewEditor() {
 
     setSubmittingPurchaseProof(true);
     try {
-      await Promise.all(
+      const proofResults = await Promise.allSettled(
         assets.map((asset) =>
           attachPurchaseProof(publishedReview.reviewId, {
             uri: asset.uri,
+            file: asset.file ?? null,
             fileName: asset.fileName ?? "purchase-receipt.jpg",
             mimeType: asset.mimeType ?? "image/jpeg",
             proofType: "receipt",
@@ -917,8 +1029,26 @@ export function ReviewEditor() {
           })
         )
       );
+      const acceptedProofCount = proofResults.filter(
+        (result) => result.status === "fulfilled"
+      ).length;
+      if (acceptedProofCount === 0) {
+        const failure = proofResults.find((result) => result.status === "rejected");
+        throw failure?.status === "rejected" && failure.reason instanceof Error
+          ? failure.reason
+          : new Error("구매인증 증빙을 접수하지 못했어요.");
+      }
+      void syncReviewPurchaseVerificationQueries(queryClient, {
+        id: publishedReview.reviewId,
+        purchaseVerifiedStatus: "pending"
+      }).catch(() => undefined);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert("구매인증 접수", "증빙을 확인한 뒤 리뷰에 구매인증을 표시해요.");
+      Alert.alert(
+        acceptedProofCount === assets.length ? "구매인증 접수" : "구매인증 일부 접수",
+        acceptedProofCount === assets.length
+          ? "증빙을 확인한 뒤 리뷰에 구매인증을 표시해요."
+          : `${acceptedProofCount}장의 증빙을 접수했어요. 접수된 증빙으로 인증을 진행합니다.`
+      );
       openPublishedReview(publishedReview.reviewId);
     } catch (error) {
       Alert.alert(
@@ -931,6 +1061,7 @@ export function ReviewEditor() {
   };
 
   const capturePhoto = useCallback(async () => {
+    const sessionVersion = createSessionVersionRef.current;
     if (mediaItems.length >= reviewMediaLimit) {
       Alert.alert("미디어는 최대 5개", "등록할 미디어를 하나 삭제한 뒤 추가해주세요.");
       return;
@@ -946,6 +1077,7 @@ export function ReviewEditor() {
 
     if (!cameraPermission?.granted) {
       const nextPermission = await requestCameraPermission();
+      if (sessionVersion !== createSessionVersionRef.current) return;
       if (!nextPermission.granted) {
         Alert.alert("사진이나 영상을 선택해주세요", undefined, [
           { text: "취소", style: "cancel" },
@@ -963,21 +1095,27 @@ export function ReviewEditor() {
         quality: 0.92,
         skipProcessing: false
       });
+      if (sessionVersion !== createSessionVersionRef.current) return;
       const next = createDraftMedia({
         uri: photo.uri,
         mediaType: "image",
         fileName: "review-camera.jpg",
         mimeType: "image/jpeg",
+        width: photo.width,
+        height: photo.height,
         source: "camera"
       });
       setMediaItems((items) => [...items, next].slice(0, reviewMediaLimit));
       setActiveMediaId(next.id);
       setCameraMode(false);
+      setSelectedLinkId(null);
+      setStickerTrayMode("menu");
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch {
+      if (sessionVersion !== createSessionVersionRef.current) return;
       Alert.alert("촬영 실패", "사진을 찍지 못했어요. 다시 시도하거나 갤러리에서 선택해주세요.");
     } finally {
-      setCapturing(false);
+      if (sessionVersion === createSessionVersionRef.current) setCapturing(false);
     }
   }, [
     cameraAvailable,
@@ -990,6 +1128,7 @@ export function ReviewEditor() {
   ]);
 
   const captureVideo = useCallback(async () => {
+    const sessionVersion = createSessionVersionRef.current;
     if (recordingVideo) {
       cameraRef.current?.stopRecording();
       return;
@@ -1010,6 +1149,7 @@ export function ReviewEditor() {
 
     if (!cameraPermission?.granted) {
       const nextPermission = await requestCameraPermission();
+      if (sessionVersion !== createSessionVersionRef.current) return;
       if (!nextPermission.granted) {
         Alert.alert("사진이나 영상을 선택해주세요", undefined, [
           { text: "취소", style: "cancel" },
@@ -1021,6 +1161,7 @@ export function ReviewEditor() {
 
     if (!microphonePermission?.granted) {
       const nextPermission = await requestMicrophonePermission();
+      if (sessionVersion !== createSessionVersionRef.current) return;
       if (!nextPermission.granted) {
         Alert.alert("마이크 권한 필요", "영상 리뷰를 촬영하려면 마이크 접근 권한이 필요합니다.");
         return;
@@ -1033,35 +1174,42 @@ export function ReviewEditor() {
     recordingStartedAtRef.current = Date.now();
     try {
       const recorded = await cameraRef.current.recordAsync({
-        maxDuration: reviewVideoMaxDurationSeconds
+        maxDuration: REVIEW_VIDEO_SOURCE_MAX_DURATION_SECONDS
       });
+      if (sessionVersion !== createSessionVersionRef.current) return;
       if (!recorded?.uri) return;
 
       const elapsedMs = recordingStartedAtRef.current
         ? Date.now() - recordingStartedAtRef.current
-        : reviewVideoMaxDurationMs;
-      const durationMs = Math.min(reviewVideoMaxDurationMs, Math.max(0, elapsedMs));
+        : REVIEW_VIDEO_SOURCE_MAX_DURATION_MS;
+      const durationMs = Math.min(REVIEW_VIDEO_SOURCE_MAX_DURATION_MS, Math.max(0, elapsedMs));
       const next = createDraftMedia({
         uri: recorded.uri,
         mediaType: "video",
         fileName: "review-camera.mp4",
         mimeType: "video/mp4",
         durationMs: durationMs > 0 ? durationMs : null,
-        trimDurationMs: reviewVideoMaxDurationMs,
+        trimStartMs: 0,
+        trimDurationMs: REVIEW_VIDEO_MAX_DURATION_MS,
         source: "camera"
       });
       setMediaItems((items) => [...items, next].slice(0, reviewMediaLimit));
       setActiveMediaId(next.id);
       setCameraMode(false);
+      setSelectedLinkId(null);
+      setStickerTrayMode("menu");
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch {
+      if (sessionVersion !== createSessionVersionRef.current) return;
       Alert.alert(
         "촬영 실패",
         "영상을 촬영하지 못했어요. 다시 시도하거나 갤러리에서 선택해주세요."
       );
     } finally {
-      recordingStartedAtRef.current = null;
-      setRecordingVideo(false);
+      if (sessionVersion === createSessionVersionRef.current) {
+        recordingStartedAtRef.current = null;
+        setRecordingVideo(false);
+      }
     }
   }, [
     cameraAvailable,
@@ -1105,8 +1253,12 @@ export function ReviewEditor() {
   };
 
   const selectActiveMedia = (id: string | null) => {
+    if (id !== activeMediaId) stopActiveVideoPlayback();
+    const nextMedia = id ? mediaItems.find((item) => item.id === id) : null;
     setActiveMediaId(id);
     setCameraMode(id === null);
+    setSelectedLinkId(null);
+    setStickerTrayMode(nextMedia && nextMedia.links.length === 0 ? "menu" : null);
   };
 
   const updateLink = (id: string, patch: Partial<DraftDirectPurchaseLink>) => {
@@ -1217,6 +1369,7 @@ export function ReviewEditor() {
       label: sticker.label,
       url: "",
       assetUri: sticker.assetUri,
+      assetFile: sticker.assetFile,
       assetFileName: sticker.assetFileName,
       assetMimeType: sticker.assetMimeType,
       widthRatio: sticker.widthRatio,
@@ -1251,6 +1404,7 @@ export function ReviewEditor() {
       stickerType: "uploaded_image",
       label: "",
       assetUri: asset.uri,
+      assetFile: asset.file ?? null,
       assetFileName: asset.fileName,
       assetMimeType: asset.mimeType,
       widthRatio: 0.24,
@@ -1259,6 +1413,7 @@ export function ReviewEditor() {
   };
 
   const returnToCamera = () => {
+    stopActiveVideoPlayback();
     setCameraMode(true);
     setSelectedLinkId(null);
     setStickerTrayMode(null);
@@ -1266,6 +1421,7 @@ export function ReviewEditor() {
   };
 
   const removeMedia = (mediaId: string) => {
+    if (mediaId === activeMediaId) stopActiveVideoPlayback();
     setMediaItems((items) => {
       const nextItems = items.filter((item) => item.id !== mediaId);
       if (activeMediaId === mediaId) {
@@ -1320,12 +1476,13 @@ export function ReviewEditor() {
   const confirmPendingSticker = () => {
     if (!pendingSticker) return;
 
-    const normalizedUrl = pendingUrl.trim();
+    const enteredUrl = pendingUrl.trim();
     const isText = pendingSticker.stickerType === "text";
     const requiresUrl = requiresPurchaseUrl(pendingSticker);
-    const hasEnteredUrl = normalizedUrl.length > 0;
-    if ((requiresUrl || hasEnteredUrl) && !/^https?:\/\//i.test(normalizedUrl)) {
-      Alert.alert("URL을 확인해주세요", "http 또는 https로 시작하는 상품 URL을 입력해주세요.");
+    const hasEnteredUrl = enteredUrl.length > 0;
+    const normalizedUrl = hasEnteredUrl ? normalizeReviewPurchaseUrl(enteredUrl) : null;
+    if ((requiresUrl || hasEnteredUrl) && !normalizedUrl) {
+      Alert.alert("URL을 확인해주세요", "올바른 http 또는 https 상품 URL을 입력해주세요.");
       return;
     }
     if (isText && pendingLabel.trim().length < 1) {
@@ -1337,8 +1494,9 @@ export function ReviewEditor() {
     const next = buildDirectLink({
       stickerType: pendingSticker.stickerType,
       label: nextLabel,
-      url: requiresUrl || hasEnteredUrl ? normalizedUrl : "",
+      url: requiresUrl || hasEnteredUrl ? (normalizedUrl ?? "") : "",
       assetUri: pendingSticker.assetUri,
+      assetFile: pendingSticker.assetFile,
       assetFileName: pendingSticker.assetFileName,
       assetMimeType: pendingSticker.assetMimeType,
       widthRatio: pendingSticker.widthRatio,
@@ -1363,11 +1521,12 @@ export function ReviewEditor() {
       return;
     }
 
-    const normalizedUrl = editingUrl.trim();
+    const enteredUrl = editingUrl.trim();
     const requiresUrl = requiresPurchaseUrl(editingLink);
-    const hasEnteredUrl = normalizedUrl.length > 0;
-    if ((requiresUrl || hasEnteredUrl) && !/^https?:\/\//i.test(normalizedUrl)) {
-      Alert.alert("URL을 확인해주세요", "http 또는 https로 시작하는 상품 URL을 입력해주세요.");
+    const hasEnteredUrl = enteredUrl.length > 0;
+    const normalizedUrl = hasEnteredUrl ? normalizeReviewPurchaseUrl(enteredUrl) : null;
+    if ((requiresUrl || hasEnteredUrl) && !normalizedUrl) {
+      Alert.alert("URL을 확인해주세요", "올바른 http 또는 https 상품 URL을 입력해주세요.");
       return;
     }
 
@@ -1375,7 +1534,7 @@ export function ReviewEditor() {
       const nextLabel = editingLabel.trim() || editingLink.label;
       updateLink(editingLinkId, {
         label: nextLabel,
-        url: hasEnteredUrl ? normalizedUrl : "",
+        url: hasEnteredUrl ? (normalizedUrl ?? "") : "",
         textColor: isTextSticker(editingLink) ? editingTextColor : editingLink.textColor,
         fontSizePx: isTextSticker(editingLink) ? editingTextFontSizePx : editingLink.fontSizePx,
         ...(isTextSticker(editingLink)
@@ -1390,9 +1549,9 @@ export function ReviewEditor() {
 
     updateLink(editingLinkId, {
       label: editingLabel.trim() || "버튼",
-      url: normalizedUrl
+      url: normalizedUrl ?? ""
     });
-    syncMerchantFromLink(editingLinkId, normalizedUrl);
+    if (normalizedUrl) syncMerchantFromLink(editingLinkId, normalizedUrl);
     closeEditLinkSheet();
     void Haptics.selectionAsync();
   };
@@ -1433,6 +1592,7 @@ export function ReviewEditor() {
       return true;
     }
     if (activeMedia) {
+      stopActiveVideoPlayback();
       setCameraMode(true);
       setSelectedLinkId(null);
       setStickerTrayMode(null);
@@ -1450,7 +1610,8 @@ export function ReviewEditor() {
     pendingSticker,
     selectedLinkId,
     stickerTrayMode,
-    step
+    step,
+    stopActiveVideoPlayback
   ]);
 
   useFocusEffect(
@@ -1468,10 +1629,14 @@ export function ReviewEditor() {
     if (!mediaNeedsImageCapture(mediaItem)) {
       return {
         uri: mediaItem.uri,
+        file: mediaItem.file,
         mediaType: mediaItem.mediaType,
         fileName: mediaItem.fileName,
         mimeType: mediaItem.mimeType,
+        width: mediaItem.width,
+        height: mediaItem.height,
         durationMs: mediaItem.durationMs,
+        trimStartMs: mediaItem.trimStartMs,
         trimDurationMs: mediaItem.trimDurationMs,
         mutedByDefault: mediaItem.mutedByDefault,
         sortOrder: index
@@ -1499,6 +1664,8 @@ export function ReviewEditor() {
         mediaType: "image",
         fileName: `shoply-edited-${index + 1}.jpg`,
         mimeType: "image/jpeg",
+        width: captureOutputSize.width,
+        height: captureOutputSize.height,
         sortOrder: index
       };
     } finally {
@@ -1511,23 +1678,43 @@ export function ReviewEditor() {
     const nextLinks = activeLinks.filter((link) => link.id !== selectedLinkId);
     updateActiveLinks(() => nextLinks);
     setSelectedLinkId(nextLinks[0]?.id ?? null);
+    if (nextLinks.length === 0) setStickerTrayMode("menu");
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
   };
 
   const goDetails = () => {
-    if (!mediaItems.length) {
-      Alert.alert("미디어가 필요해요", "리뷰 사진이나 영상을 먼저 선택해주세요.");
+    if (!mediaItems.some((item) => item.mediaType === "image")) {
+      Alert.alert("사진이 필요해요", "리뷰 사진을 하나 이상 선택해주세요.");
+      return;
+    }
+    const missingStickerIndex = mediaItems.findIndex((item) => item.links.length === 0);
+    if (missingStickerIndex >= 0) {
+      setActiveMediaId(mediaItems[missingStickerIndex]?.id ?? null);
+      setStickerTrayMode("menu");
+      Alert.alert(
+        "스티커를 하나씩 추가해주세요",
+        "사진과 영상마다 + 버튼에서 스티커를 하나 이상 추가하면 다음 단계가 열려요."
+      );
       return;
     }
     if (invalidStickerLinks.length > 0) {
-      Alert.alert("스티커 링크 확인 필요", "상품 스티커 URL은 http 또는 https로 시작해야 해요.");
+      Alert.alert("스티커 링크 확인 필요", "올바른 http 또는 https 상품 URL을 입력해주세요.");
       return;
     }
+    if (!hasPublishableLink) {
+      Alert.alert(
+        "상품 링크가 필요해요",
+        "+ 버튼에서 버튼 또는 스티커를 추가하고 상품 URL을 연결해야 리뷰를 등록할 수 있어요."
+      );
+      return;
+    }
+    stopActiveVideoPlayback();
     setStep("details");
     void Haptics.selectionAsync();
   };
 
   const publishReview = async (values: ReviewDetailsFormValues) => {
+    const sessionVersion = createSessionVersionRef.current;
     if (!user) {
       Alert.alert(
         "로그인이 필요해요",
@@ -1544,64 +1731,111 @@ export function ReviewEditor() {
       Alert.alert("미디어가 필요해요", "리뷰 사진이나 영상을 하나 이상 선택해주세요.");
       return;
     }
+    if (!mediaItems.some((item) => item.mediaType === "image")) {
+      setStep("media");
+      Alert.alert("사진이 필요해요", "리뷰 사진을 하나 이상 선택해주세요.");
+      return;
+    }
+    if (mediaItems.some((item) => item.links.length === 0)) {
+      setStep("media");
+      Alert.alert("스티커를 확인해주세요", "사진과 영상마다 스티커를 하나 이상 추가해주세요.");
+      return;
+    }
     if (!selectedCategory) {
       Alert.alert("카테고리 선택 필요", "카테고리를 선택해야 게시 요청까지 진행할 수 있어요.");
       return;
     }
-    if (invalidStickerLinks.length > 0) {
-      Alert.alert("스티커 URL 확인 필요", "URL을 입력한 스티커는 http 또는 https로 시작해야 해요.");
+    if (!selectedBrands.length) {
+      Alert.alert("브랜드 선택 필요", "리뷰한 상품의 브랜드를 하나 이상 선택해주세요.");
       return;
     }
-    const normalizedTitle = values.title.trim();
+    if (!selectedMerchantSites.length) {
+      Alert.alert("구매처 선택 필요", "상품을 구매한 스토어나 사이트를 하나 이상 선택해주세요.");
+      return;
+    }
+    if (invalidStickerLinks.length > 0) {
+      Alert.alert("스티커 URL 확인 필요", "올바른 http 또는 https 상품 URL을 입력해주세요.");
+      return;
+    }
+    if (!hasPublishableLink) {
+      setStep("media");
+      Alert.alert(
+        "상품 링크가 필요해요",
+        "게시 요청 전에 사진이나 영상 위 버튼 또는 스티커에 상품 URL을 연결해주세요."
+      );
+      return;
+    }
+    const normalizedProductName = values.productName.trim();
     const normalizedBody = values.body?.trim() ?? "";
     const normalizedPrice = parsePurchasePrice(values.purchasePrice);
+    let submissionStage: ReviewSubmissionStage = "merchant";
+    let mediaPreparationCurrent = true;
 
     setSubmitting(true);
+    const preparedMediaPromise = prepareReviewMediaSequentially(
+      mediaItems,
+      prepareMediaForUpload,
+      () => mediaPreparationCurrent && sessionVersion === createSessionVersionRef.current
+    ).then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason: unknown) => ({ status: "rejected" as const, reason })
+    );
     try {
-      const resolvedLinkMerchants = await Promise.all(
-        purchaseLinks.map(async (link) => {
-          if (link.merchantSiteId && link.merchantName) {
-            return { id: link.merchantSiteId, name: link.merchantName };
-          }
-          const merchant = await resolveMerchantIdentity({ url: link.url });
-          return { id: merchant.id, name: merchant.name };
-        })
-      );
+      const productIdentityName = reviewProductIdentityName({
+        productName: normalizedProductName,
+        brandName: selectedBrands[0]?.name,
+        categoryName: selectedCategory.name,
+        linkLabel: purchaseLinks[0]?.label
+      });
+      const { merchants: resolvedLinkMerchants, product } =
+        await resolveReviewSubmissionDependencies({
+          resolveMerchants: () =>
+            Promise.all(
+              purchaseLinks.map(async (link) => {
+                const normalizedUrl = normalizeReviewPurchaseUrl(link.url);
+                if (!normalizedUrl) {
+                  throw new Error("상품 URL을 다시 확인해주세요.");
+                }
+                if (link.merchantSiteId && link.merchantName) {
+                  return { id: link.merchantSiteId, name: link.merchantName, url: normalizedUrl };
+                }
+                const merchant = await resolveMerchantIdentity({ url: normalizedUrl });
+                return { id: merchant.id, name: merchant.name, url: normalizedUrl };
+              })
+            ),
+          resolveProduct: () =>
+            purchaseLinks.length
+              ? resolveReviewProduct({
+                  productName: productIdentityName,
+                  brandId: selectedBrands[0]?.id,
+                  brandName: selectedBrands[0]?.name,
+                  categoryId: selectedCategory.id
+                })
+              : Promise.resolve(null)
+        });
+      if (sessionVersion !== createSessionVersionRef.current) return;
       const brandIds = uniqueIdentityIds(selectedBrands);
       const merchantSiteIds = uniqueIdentityIds([
         ...selectedMerchantSites,
         ...resolvedLinkMerchants
       ]);
-      const productIdentityName =
-        purchaseLinks[0]?.label?.trim() ||
-        [selectedBrands[0]?.name, selectedCategory.name].filter(Boolean).join(" ");
-      const product = purchaseLinks.length
-        ? await resolveReviewProduct({
-            productName: productIdentityName,
-            brandId: selectedBrands[0]?.id,
-            brandName: selectedBrands[0]?.name,
-            categoryId: selectedCategory.id
-          })
-        : null;
+      submissionStage = "draft";
       const draft = await createReviewDraft({
         productId: product?.id,
         brandId: brandIds[0] ?? product?.brand?.id,
         brandIds,
         merchantSiteIds,
         categoryId: selectedCategory.id,
-        title: normalizedTitle,
         body: normalizedBody,
-        purchasePrice: normalizedPrice || undefined,
+        purchasePrice: normalizedPrice,
         disclosureState: values.disclosure
       });
-      const preparedMedia: Array<{ mediaItem: DraftReviewMedia; uploadMedia: DraftMediaInput }> =
-        [];
-      for (const [index, mediaItem] of mediaItems.entries()) {
-        preparedMedia.push({
-          mediaItem,
-          uploadMedia: await prepareMediaForUpload(mediaItem, index)
-        });
-      }
+      if (sessionVersion !== createSessionVersionRef.current) return;
+      submissionStage = "media";
+      const preparedMediaResult = await preparedMediaPromise;
+      if (preparedMediaResult.status === "rejected") throw preparedMediaResult.reason;
+      const preparedMedia = preparedMediaResult.value;
+      if (sessionVersion !== createSessionVersionRef.current) return;
 
       const attachedMedia = await Promise.all(
         preparedMedia.map(async ({ mediaItem, uploadMedia }) => ({
@@ -1609,77 +1843,106 @@ export function ReviewEditor() {
           media: await attachReviewMedia(draft.id, uploadMedia)
         }))
       );
+      if (sessionVersion !== createSessionVersionRef.current) return;
 
-      const linkTasks: Array<Promise<void>> = [];
-      linkTasks.push(
-        ...attachedMedia.flatMap(({ mediaItem, media }) =>
+      submissionStage = "link";
+      const resolveOfferOnce = createDeduplicatedDirectPurchaseOfferResolver();
+      const preparedLinks = await Promise.all(
+        attachedMedia.flatMap(({ mediaItem, media }) =>
           mediaItem.links.filter(isPurchaseLinkSticker).map(async (link) => {
             const linkMerchant =
               resolvedLinkMerchants[purchaseLinks.findIndex((item) => item.id === link.id)];
-            const linkWithMerchant = linkMerchant
-              ? {
-                  ...link,
-                  merchantSiteId: linkMerchant.id,
-                  merchantName: linkMerchant.name
-                }
-              : link;
-            const assetUrl =
+            const normalizedUrl = linkMerchant?.url ?? normalizeReviewPurchaseUrl(link.url);
+            if (!normalizedUrl) {
+              throw new Error("상품 URL을 다시 확인해주세요.");
+            }
+            const linkWithMerchant = {
+              ...link,
+              url: normalizedUrl,
+              ...(linkMerchant
+                ? {
+                    merchantSiteId: linkMerchant.id,
+                    merchantName: linkMerchant.name
+                  }
+                : {})
+            };
+            const [assetUrl, resolved] = await Promise.all([
               linkWithMerchant.stickerType === "uploaded_image" && linkWithMerchant.assetUri
-                ? await uploadReviewStickerImage({
+                ? uploadReviewStickerImage({
                     uri: linkWithMerchant.assetUri,
+                    file: linkWithMerchant.assetFile,
                     fileName: linkWithMerchant.assetFileName,
                     mimeType: linkWithMerchant.assetMimeType
                   })
-                : linkWithMerchant.assetUrl;
-            const enrichedLink = { ...linkWithMerchant, assetUrl };
-            const resolved = await resolveDirectPurchaseOffer({
-              productId: product!.id,
-              productName: productIdentityName,
-              link: enrichedLink,
-              price: normalizedPrice || undefined
-            });
-            await addDirectPurchaseLink(draft.id, enrichedLink, {
-              productId: product!.id,
-              productOfferId: resolved.offer.id,
-              commerceDestinationId: resolved.destination.id,
-              mediaId: media.id
-            });
+                : Promise.resolve(linkWithMerchant.assetUrl),
+              resolveOfferOnce({
+                productId: product!.id,
+                productName: productIdentityName,
+                link: linkWithMerchant,
+                price: normalizedPrice || undefined
+              })
+            ]);
+
+            return {
+              link: { ...linkWithMerchant, assetUrl },
+              mediaId: media.id,
+              resolved
+            };
           })
         )
       );
-      await Promise.all(linkTasks);
+      if (sessionVersion !== createSessionVersionRef.current) return;
 
+      // Link rows are independent and the server increments activeLinkCount atomically.
+      await attachReviewLinksConcurrently(
+        preparedLinks.map(
+          ({ link, mediaId, resolved }) =>
+            () =>
+              addDirectPurchaseLink(draft.id, link, {
+                productId: product!.id,
+                productOfferId: resolved.offer.id,
+                commerceDestinationId: resolved.destination.id,
+                mediaId
+              })
+        )
+      );
+      if (sessionVersion !== createSessionVersionRef.current) return;
+
+      submissionStage = "publish";
       const published = await requestReviewPublish(draft.id);
+      if (sessionVersion !== createSessionVersionRef.current) return;
+      const publishedReviewId = published.id ?? draft.id;
+      void invalidatePublishedReviewQueries(queryClient, user.id, publishedReviewId).catch(
+        () => undefined
+      );
       captureActionEventsQuietly([
         {
           eventType: "review_submission_accepted",
           targetType: "review",
-          targetId: published.id ?? draft.id,
-          reviewId: published.id ?? draft.id,
+          targetId: publishedReviewId,
+          reviewId: publishedReviewId,
           sourceSurface: "review_create"
         }
       ]);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      setPublishedReview({
-        reviewId: published.id ?? draft.id,
-        productName: normalizedTitle,
-        purchasePrice: normalizedPrice
-      });
+      openPublishedReview(publishedReviewId);
     } catch (error) {
+      if (sessionVersion !== createSessionVersionRef.current) return;
+      const failureStage =
+        error instanceof ReviewSubmissionDependencyError ? error.stage : submissionStage;
+      const failureReason = error instanceof ReviewSubmissionDependencyError ? error.reason : error;
       captureActionEventsQuietly([
         {
           eventType: "review_publish_failed",
           targetType: "review",
           sourceSurface: "review_create",
-          payload: { stage: "submission" }
+          payload: reviewSubmissionFailurePayload(failureStage, failureReason)
         }
       ]);
-      Alert.alert(
-        "게시 요청 실패",
-        error instanceof Error ? error.message : "잠시 후 다시 시도해주세요."
-      );
+      Alert.alert("리뷰 등록 실패", reviewSubmissionFailureMessage(failureStage, failureReason));
     } finally {
-      setSubmitting(false);
+      mediaPreparationCurrent = false;
+      if (sessionVersion === createSessionVersionRef.current) setSubmitting(false);
     }
   };
 
@@ -1704,6 +1967,7 @@ export function ReviewEditor() {
             capturing={capturing}
             recordingVideo={recordingVideo}
             directLinks={activeLinks}
+            mediaReadyForDetails={mediaReadyForDetails}
             selectedLink={selectedLink}
             selectedLinkId={selectedLinkId}
             stickerTrayMode={stickerTrayMode}
@@ -1721,6 +1985,10 @@ export function ReviewEditor() {
             updateLink={updateLink}
             updateActiveMediaTransform={updateActiveMediaTransform}
             toggleActiveVideoMuted={toggleActiveVideoMuted}
+            updateActiveVideoDuration={updateActiveVideoDuration}
+            updateActiveVideoDimensions={updateActiveVideoDimensions}
+            updateActiveVideoClipStart={updateActiveVideoClipStart}
+            registerActiveVideoPlaybackStop={registerActiveVideoPlaybackStop}
             openEditLinkSheet={openEditLinkSheet}
             capturePhoto={capturePhoto}
             captureVideo={captureVideo}
@@ -1826,11 +2094,36 @@ export function ReviewEditor() {
         style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
+        <AdaptiveStickyHeader
+          includeTopInset
+          scrollY={detailsScrollY}
+          style={styles.detailsStickyHeader}
+        >
+          <View style={styles.detailsHeader}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="리뷰 등록 이전 화면으로 돌아가기"
+              hitSlop={10}
+              onPress={handleBackPress}
+              style={({ pressed }) => [styles.detailsBackButton, { opacity: pressed ? 0.68 : 1 }]}
+            >
+              <ChevronLeft size={24} color={theme.semantic.color.text} />
+            </Pressable>
+            <View style={styles.detailsHeaderCopy}>
+              <View style={styles.detailsHeaderTitleRow}>
+                <ShoplyText variant="titleLg">리뷰 등록</ShoplyText>
+              </View>
+              <ShoplyText variant="caption" color="textMuted">
+                02 / 02 · 정보 입력
+              </ShoplyText>
+            </View>
+          </View>
+        </AdaptiveStickyHeader>
         <Animated.ScrollView
           contentContainerStyle={[
             styles.content,
             {
-              paddingTop: insets.top + 18,
+              paddingTop: 0,
               paddingBottom: Math.max(insets.bottom + 24, 40)
             }
           ]}
@@ -1838,27 +2131,7 @@ export function ReviewEditor() {
           onScroll={detailsScrollHandler}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
-          stickyHeaderIndices={[0]}
         >
-          <AdaptiveStickyHeader scrollY={detailsScrollY} style={styles.detailsStickyHeader}>
-            <View style={styles.detailsHeader}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="리뷰 등록 이전 화면으로 돌아가기"
-                hitSlop={10}
-                onPress={handleBackPress}
-                style={({ pressed }) => [styles.detailsBackButton, { opacity: pressed ? 0.68 : 1 }]}
-              >
-                <ChevronLeft size={24} color={theme.semantic.color.text} />
-              </Pressable>
-              <View style={styles.detailsHeaderCopy}>
-                <ShoplyText variant="titleLg">리뷰 등록</ShoplyText>
-              </View>
-            </View>
-          </AdaptiveStickyHeader>
-
-          <ReviewDetailsIntro mediaItems={mediaItems} />
-
           <DetailsStep
             control={control}
             errors={errors}
@@ -1906,7 +2179,7 @@ export function ReviewEditor() {
               onPress={handleSubmit(publishReview, () => {
                 Alert.alert(
                   "필수 정보를 확인해주세요",
-                  "카테고리, 리뷰 제목과 본문, 구매금액, 광고·협찬 여부를 확인해주세요."
+                  "카테고리, 브랜드, 구매처, 상품명, 리뷰 본문, 구매금액, 광고·협찬 여부를 확인해주세요."
                 );
               })}
               style={{ flex: 1 }}
@@ -1939,6 +2212,7 @@ function MediaEditorStep({
   capturing,
   recordingVideo,
   directLinks,
+  mediaReadyForDetails,
   selectedLink,
   selectedLinkId,
   stickerTrayMode,
@@ -1956,6 +2230,10 @@ function MediaEditorStep({
   updateLink,
   updateActiveMediaTransform,
   toggleActiveVideoMuted,
+  updateActiveVideoDuration,
+  updateActiveVideoDimensions,
+  updateActiveVideoClipStart,
+  registerActiveVideoPlaybackStop,
   openEditLinkSheet,
   capturePhoto,
   captureVideo,
@@ -1976,6 +2254,7 @@ function MediaEditorStep({
   capturing: boolean;
   recordingVideo: boolean;
   directLinks: DraftDirectPurchaseLink[];
+  mediaReadyForDetails: boolean;
   selectedLink: DraftDirectPurchaseLink | null;
   selectedLinkId: string | null;
   stickerTrayMode: StickerTrayMode | null;
@@ -1993,6 +2272,10 @@ function MediaEditorStep({
   updateLink: (id: string, patch: Partial<DraftDirectPurchaseLink>) => void;
   updateActiveMediaTransform: (transform: MediaCanvasTransform) => void;
   toggleActiveVideoMuted: () => void;
+  updateActiveVideoDuration: (durationSeconds: number) => void;
+  updateActiveVideoDimensions: (width: number, height: number) => void;
+  updateActiveVideoClipStart: (startSeconds: number) => void;
+  registerActiveVideoPlaybackStop: (stop: (() => void) | null) => void;
   openEditLinkSheet: (link: DraftDirectPurchaseLink) => void;
   capturePhoto: () => void;
   captureVideo: () => void;
@@ -2002,6 +2285,7 @@ function MediaEditorStep({
   onBack: () => void;
   goDetails: () => void;
 }) {
+  const windowSize = useWindowDimensions();
   const [mediaSlotSize, setMediaSlotSize] = useState<MeasuredSize>({ width: 0, height: 0 });
   const turnActiveMedia = (direction: -1 | 1) => {
     if (mediaItems.length <= 1 || !activeMedia) return;
@@ -2047,35 +2331,54 @@ function MediaEditorStep({
     );
   }, []);
   const showStickerTools = Boolean(stickerTrayMode || selectedLink);
-  const showCameraControls = Boolean(
-    activeMedia ||
-    (cameraAvailable === true && cameraPermissionStatus === PermissionStatus.GRANTED && cameraReady)
+  const showCameraControls = shouldShowCameraControls({
+    stickerToolsOpen: showStickerTools,
+    hasMedia: Boolean(activeMedia),
+    cameraReady
+  });
+  const previewAspectRatio =
+    activeMedia?.mediaType === "video"
+      ? windowSize.width / Math.max(1, windowSize.height)
+      : captureCanvasSize.width / captureCanvasSize.height;
+  const mediaFrameStyle = useMemo(
+    () => mediaFrameSizeStyle(mediaSlotSize, previewAspectRatio),
+    [mediaSlotSize, previewAspectRatio]
   );
-  const mediaFrameStyle = useMemo(() => mediaFrameSizeStyle(mediaSlotSize), [mediaSlotSize]);
 
   return (
     <View style={styles.mediaStage}>
       <View style={[styles.mediaHeader, { paddingTop: Math.max(topInset, 8) }]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="리뷰 등록에서 뒤로가기"
-          hitSlop={10}
-          onPress={onBack}
-          style={({ pressed }) => [styles.mediaBackButton, { opacity: pressed ? 0.68 : 1 }]}
-        >
-          <ChevronLeft size={24} color="white" />
-        </Pressable>
-        {activeMedia ? (
-          <Button
-            label="다음"
-            size="sm"
-            icon={<ChevronRight size={16} color="white" />}
-            iconPosition="right"
-            accessibilityHint="리뷰 제목과 본문 입력으로 이동합니다"
-            onPress={goDetails}
-            style={styles.mediaTopNextButton}
-          />
-        ) : null}
+        <View style={[styles.mediaHeaderSide, styles.mediaHeaderSideStart]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="리뷰 등록에서 뒤로가기"
+            hitSlop={10}
+            onPress={onBack}
+            style={({ pressed }) => [styles.mediaBackButton, { opacity: pressed ? 0.68 : 1 }]}
+          >
+            <ChevronLeft size={24} color="white" />
+          </Pressable>
+        </View>
+        <View pointerEvents="none" style={styles.mediaHeaderCenter}>
+          <View style={styles.mediaStepBadge}>
+            <ShoplyText variant="caption" numberOfLines={1} style={styles.overlayText}>
+              01 / 02 · 미디어 꾸미기
+            </ShoplyText>
+          </View>
+        </View>
+        <View style={[styles.mediaHeaderSide, styles.mediaHeaderSideEnd]}>
+          {mediaReadyForDetails ? (
+            <Button
+              label="다음"
+              size="sm"
+              icon={<ChevronRight size={16} color="white" />}
+              iconPosition="right"
+              accessibilityHint="상품명과 리뷰 본문 입력으로 이동합니다"
+              onPress={goDetails}
+              style={styles.mediaTopNextButton}
+            />
+          ) : null}
+        </View>
       </View>
       <View style={styles.mediaCanvasSlot} onLayout={handleMediaSlotLayout}>
         {activeMedia ? (
@@ -2087,6 +2390,9 @@ function MediaEditorStep({
               mediaUri={activeMedia.uri}
               mediaType={activeMedia.mediaType}
               mediaMuted={activeMedia.mutedByDefault}
+              mediaDurationMs={activeMedia.durationMs}
+              videoClipStartMs={activeMedia.trimStartMs}
+              videoMaxDurationSeconds={REVIEW_VIDEO_MAX_DURATION_SECONDS}
               mediaTransform={activeMedia.transform}
               mediaTransformEnabled={false}
               stickers={directLinks}
@@ -2096,6 +2402,10 @@ function MediaEditorStep({
               onChangeSticker={updateLink}
               onChangeMediaTransform={updateActiveMediaTransform}
               onSwipeMedia={selectedLinkId ? undefined : turnActiveMedia}
+              onVideoDurationChange={updateActiveVideoDuration}
+              onVideoDimensionsChange={updateActiveVideoDimensions}
+              onVideoClipStartChange={updateActiveVideoClipStart}
+              onVideoPlaybackStopReady={registerActiveVideoPlaybackStop}
             />
             {activeMedia.mediaType === "video" ? (
               <Pressable
@@ -2162,7 +2472,7 @@ function MediaEditorStep({
           />
         )}
 
-        {showStickerTools || !showCameraControls ? null : (
+        {showCameraControls ? (
           <CameraControls
             cameraReady={cameraReady}
             capturing={capturing}
@@ -2180,7 +2490,7 @@ function MediaEditorStep({
             setCaptureMode={setCameraCaptureMode}
             togglePlusMenu={togglePlusMenu}
           />
-        )}
+        ) : null}
       </View>
     </View>
   );
@@ -2262,6 +2572,11 @@ function CameraControls({
   togglePlusMenu: () => void;
 }) {
   const disabled = !hasMedia && !recordingVideo && (!cameraReady || capturing);
+  const { width: viewportWidth } = useWindowDimensions();
+  const captureButtonLeft = centeredControlLeft(
+    viewportWidth - mediaBottomHorizontalInset * 2,
+    captureButtonSize
+  );
 
   return (
     <View style={styles.captureControlsWrap}>
@@ -2282,18 +2597,20 @@ function CameraControls({
         </View>
       )}
       <View style={styles.captureControls}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="갤러리에서 리뷰 사진이나 영상 선택"
-          disabled={recordingVideo}
-          onPress={pickMedia}
-          style={[styles.galleryControl, recordingVideo ? styles.captureButtonDisabled : null]}
-        >
-          <Images size={18} color="white" />
-          <ShoplyText variant="caption" style={styles.overlayText}>
-            앨범
-          </ShoplyText>
-        </Pressable>
+        <View style={[styles.captureSideSlot, styles.captureSideSlotStart]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="갤러리에서 리뷰 사진이나 영상 선택"
+            disabled={recordingVideo}
+            onPress={pickMedia}
+            style={[styles.galleryControl, recordingVideo ? styles.captureButtonDisabled : null]}
+          >
+            <Images size={18} color="white" />
+            <ShoplyText variant="caption" style={styles.overlayText}>
+              앨범
+            </ShoplyText>
+          </Pressable>
+        </View>
 
         <Pressable
           accessibilityRole="button"
@@ -2310,6 +2627,7 @@ function CameraControls({
           onPress={captureMedia}
           style={[
             styles.captureButton,
+            { left: captureButtonLeft },
             recordingVideo ? styles.captureButtonRecording : null,
             disabled ? styles.captureButtonDisabled : null
           ]}
@@ -2323,15 +2641,17 @@ function CameraControls({
           />
         </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="스티커 추가 메뉴"
-          disabled={recordingVideo}
-          onPress={togglePlusMenu}
-          style={[styles.plusControl, recordingVideo ? styles.captureButtonDisabled : null]}
-        >
-          <Plus size={21} color="white" />
-        </Pressable>
+        <View style={[styles.captureSideSlot, styles.captureSideSlotEnd]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="스티커 추가 메뉴"
+            disabled={recordingVideo}
+            onPress={togglePlusMenu}
+            style={[styles.plusControl, recordingVideo ? styles.captureButtonDisabled : null]}
+          >
+            <Plus size={21} color="white" />
+          </Pressable>
+        </View>
       </View>
     </View>
   );
@@ -2402,7 +2722,7 @@ function MediaRail({
 
   return (
     <Animated.View
-      entering={FadeInDown.duration(180)}
+      entering={FadeInDown.duration(180).reduceMotion(ReduceMotion.System)}
       style={[styles.mediaRail, { backgroundColor: theme.semantic.color.mediaScrimStrong }]}
     >
       <View style={styles.mediaRailHeader}>
@@ -2578,7 +2898,16 @@ function CaptureDecorativeSticker({ sticker }: { sticker: DraftDirectPurchaseLin
   return (
     <View
       pointerEvents="none"
-      style={[styles.captureTextSticker, { height, left: textLeft, top: textTop, width }]}
+      style={[
+        styles.captureTextSticker,
+        {
+          backgroundColor: textStickerBackdropColor(sticker.textColor ?? defaultTextStickerColor),
+          height,
+          left: textLeft,
+          top: textTop,
+          width
+        }
+      ]}
     >
       <ShoplyText
         variant="titleMd"
@@ -2613,11 +2942,14 @@ function transformedMediaCaptureStyle(transform: MediaCanvasTransform) {
   } as const;
 }
 
-function mediaFrameSizeStyle(slotSize: MeasuredSize) {
+function mediaFrameSizeStyle(slotSize: MeasuredSize, aspectRatio: number) {
   if (slotSize.width <= 0 || slotSize.height <= 0) return null;
 
-  const aspectRatio = captureCanvasSize.width / captureCanvasSize.height;
-  const widthLimitedHeight = slotSize.width / aspectRatio;
+  const safeAspectRatio =
+    Number.isFinite(aspectRatio) && aspectRatio > 0
+      ? aspectRatio
+      : captureCanvasSize.width / captureCanvasSize.height;
+  const widthLimitedHeight = slotSize.width / safeAspectRatio;
   if (widthLimitedHeight <= slotSize.height) {
     return {
       height: widthLimitedHeight,
@@ -2627,7 +2959,7 @@ function mediaFrameSizeStyle(slotSize: MeasuredSize) {
 
   return {
     height: slotSize.height,
-    width: slotSize.height * aspectRatio
+    width: slotSize.height * safeAspectRatio
   };
 }
 
@@ -2672,7 +3004,9 @@ function StickerTray({
   const theme = useShoplyTheme();
   if (mode === "menu") {
     return (
-      <View
+      <Animated.View
+        entering={FadeInDown.duration(180).reduceMotion(ReduceMotion.System)}
+        exiting={FadeOutDown.duration(140).reduceMotion(ReduceMotion.System)}
         style={[
           styles.stickerTray,
           {
@@ -2719,7 +3053,7 @@ function StickerTray({
             onPress={() => onSelectMode("text")}
           />
         </View>
-      </View>
+      </Animated.View>
     );
   }
 
@@ -2759,7 +3093,9 @@ function StickerTray({
             }));
 
   return (
-    <View
+    <Animated.View
+      entering={FadeInDown.duration(180).reduceMotion(ReduceMotion.System)}
+      exiting={FadeOutDown.duration(140).reduceMotion(ReduceMotion.System)}
       style={[
         styles.stickerTray,
         {
@@ -2810,7 +3146,7 @@ function StickerTray({
           />
         ))}
       </ScrollView>
-    </View>
+    </Animated.View>
   );
 }
 
@@ -2893,6 +3229,10 @@ function StickerTrayItem({
 }
 
 function PresetArtwork({ variant, label }: { variant: StickerArtworkVariant; label: string }) {
+  if (isShoplyStickerArtworkVariant(variant)) {
+    return <ShoplyStickerArtwork variant={variant} label={label} />;
+  }
+
   const geometry = getStickerArtworkGeometry(variant);
   const textColor = variant === "chrome" ? "#080B12" : "#FFFFFF";
   const labelBackground =
@@ -3045,40 +3385,6 @@ function SvgArtworkLabel({
   );
 }
 
-function artworkLabelMetrics(label: string, baseFontSize: number, maxWidth: number) {
-  const rawText = label.trim() || "LINK";
-  const minWidth = 34;
-  const horizontalPadding = 16;
-  const minFontSize = 9;
-  const text = fitArtworkLabel(rawText, (maxWidth - horizontalPadding) / minFontSize);
-  const units = Math.max(1, textWidthUnits(text));
-  const maxTextWidth = maxWidth - horizontalPadding;
-  const fontSize = Math.max(minFontSize, Math.min(baseFontSize, maxTextWidth / units));
-  const width = Math.min(maxWidth, Math.max(minWidth, units * fontSize + horizontalPadding));
-
-  return { text, width, fontSize };
-}
-
-function fitArtworkLabel(text: string, maxUnits: number) {
-  if (textWidthUnits(text) <= maxUnits) return text;
-
-  const suffix = "...";
-  let next = "";
-  for (const character of Array.from(text)) {
-    if (textWidthUnits(`${next}${character}${suffix}`) > maxUnits) break;
-    next += character;
-  }
-
-  return next ? `${next}${suffix}` : suffix;
-}
-
-function textWidthUnits(text: string) {
-  return Array.from(text).reduce((total, character) => {
-    if (character === " ") return total + 0.42;
-    return total + (character.charCodeAt(0) > 127 ? 0.98 : 0.62);
-  }, 0);
-}
-
 function StickerInspector({
   directLinks,
   selectedLink,
@@ -3105,7 +3411,7 @@ function StickerInspector({
 
   return (
     <Animated.View
-      entering={FadeInDown.duration(180)}
+      entering={FadeInDown.duration(180).reduceMotion(ReduceMotion.System)}
       style={[
         styles.stickerInspector,
         {
@@ -3120,7 +3426,12 @@ function StickerInspector({
         contentContainerStyle={styles.linkList}
       >
         {directLinks.map((link, index) => (
-          <Animated.View key={link.id} entering={FadeIn.delay(index * 35).duration(160)}>
+          <Animated.View
+            key={link.id}
+            entering={FadeIn.delay(index * 35)
+              .duration(160)
+              .reduceMotion(ReduceMotion.System)}
+          >
             <Pressable
               onPress={() => setSelectedLinkId(link.id)}
               style={[
@@ -3441,15 +3752,17 @@ function MultiIdentityInput({
   selected,
   onRemove,
   onCommit,
-  onSelectSuggestion
+  onSelectSuggestion,
+  onComplete
 }: {
   kind: IdentityKind;
   label: string;
   placeholder: string;
   selected: SelectedIdentity[];
   onRemove: (id: string) => void;
-  onCommit: (value: string) => void | Promise<void>;
+  onCommit: (value: string) => boolean | Promise<boolean>;
   onSelectSuggestion: (identity: SelectedIdentity) => void;
+  onComplete: () => void;
 }) {
   const theme = useShoplyTheme();
   const [value, setValue] = useState("");
@@ -3461,6 +3774,13 @@ function MultiIdentityInput({
   const duplicateInput = selected.some(
     (item) => normalizeIdentityInput(item.name) === normalizedValue
   );
+  const identityActionPending = isSuggestionLoading || isCommitting;
+  const changeValue = (nextValue: string) => {
+    setValue(nextValue);
+    setSuggestions([]);
+    setSuggestionFailed(false);
+    setIsSuggestionLoading(Boolean(normalizeIdentityInput(nextValue)));
+  };
 
   useEffect(() => {
     if (!normalizedValue || duplicateInput || selected.length >= identitySelectionLimit) {
@@ -3471,21 +3791,35 @@ function MultiIdentityInput({
     }
 
     let active = true;
+    setSuggestions([]);
     setIsSuggestionLoading(true);
     setSuggestionFailed(false);
     const timer = setTimeout(() => {
-      const findCandidates =
-        kind === "brand" ? findBrandCandidates(value.trim()) : findMerchantCandidates(value.trim());
+      const findExisting =
+        kind === "brand"
+          ? searchExistingBrands(value.trim())
+          : searchExistingMerchantSites(value.trim());
 
-      void findCandidates
-        .then((candidates) => {
+      void findExisting
+        .catch(() => [])
+        .then(async (existing) => {
+          if (!active) return;
+          const fallbackCandidates =
+            existing.length > 0
+              ? []
+              : await (kind === "brand"
+                  ? findBrandCandidates(value.trim())
+                  : findMerchantCandidates(value.trim()));
           if (!active) return;
           const selectedKeys = new Set(selected.map((item) => normalizeIdentityInput(item.name)));
-          const next = candidates
-            .map(identityCandidateEntity)
-            .filter((entity): entity is NonNullable<typeof entity> => Boolean(entity))
+          const next = [
+            ...existing.map((entity) => ({ id: entity.id, name: entity.name })),
+            ...fallbackCandidates
+              .map(identityCandidateEntity)
+              .filter((entity): entity is NonNullable<typeof entity> => Boolean(entity))
+              .map((entity) => ({ id: entity.id, name: entity.name }))
+          ]
             .filter((entity) => !selectedKeys.has(normalizeIdentityInput(entity.name)))
-            .map((entity) => ({ id: entity.id, name: entity.name }))
             .filter(
               (identity, index, identities) =>
                 identities.findIndex(
@@ -3505,7 +3839,7 @@ function MultiIdentityInput({
         .finally(() => {
           if (active) setIsSuggestionLoading(false);
         });
-    }, 160);
+    }, identitySearchDebounceMs);
 
     return () => {
       active = false;
@@ -3515,12 +3849,15 @@ function MultiIdentityInput({
 
   const commit = async () => {
     const next = value.trim();
-    if (!next || duplicateInput || isCommitting) return;
+    if (!next || duplicateInput || identityActionPending) return;
     setIsCommitting(true);
     try {
-      await onCommit(next);
-      setValue("");
-      setSuggestions([]);
+      const committed = await onCommit(next);
+      if (committed) {
+        setValue("");
+        setSuggestions([]);
+        onComplete();
+      }
     } finally {
       setIsCommitting(false);
     }
@@ -3560,9 +3897,11 @@ function MultiIdentityInput({
           <View style={styles.identityInputField}>
             <Field
               value={value}
-              onChangeText={setValue}
+              onChangeText={changeValue}
               onSubmitEditing={() => void commit()}
-              returnKeyType="done"
+              accessibilityLabel={`${label} 검색`}
+              autoFocus
+              returnKeyType="search"
               placeholder={placeholder}
               focusScale={false}
             />
@@ -3571,7 +3910,7 @@ function MultiIdentityInput({
             label="추가"
             variant="tertiary"
             loading={isCommitting}
-            disabled={!normalizedValue || duplicateInput || isSuggestionLoading}
+            disabled={!normalizedValue || duplicateInput || identityActionPending}
             onPress={() => void commit()}
           />
         </View>
@@ -3602,17 +3941,20 @@ function MultiIdentityInput({
                 key={suggestion.id}
                 accessibilityRole="button"
                 accessibilityLabel={`${suggestion.name} ${label} 추천 추가`}
+                disabled={identityActionPending}
                 onPress={() => {
+                  if (identityActionPending) return;
                   setValue("");
                   setSuggestions([]);
                   onSelectSuggestion(suggestion);
+                  onComplete();
                 }}
                 style={({ pressed }) => [
                   styles.identitySuggestionChip,
                   {
                     backgroundColor: theme.semantic.color.surfaceMuted,
                     borderColor: theme.semantic.color.border,
-                    opacity: pressed ? 0.64 : 1
+                    opacity: identityActionPending ? 0.4 : pressed ? 0.64 : 1
                   }
                 ]}
               >
@@ -3635,66 +3977,6 @@ function MultiIdentityInput({
   );
 }
 
-function ReviewDetailsIntro({ mediaItems }: { mediaItems: DraftReviewMedia[] }) {
-  const theme = useShoplyTheme();
-  const cover = mediaItems[0];
-
-  return (
-    <Animated.View
-      entering={FadeInDown.duration(260)}
-      style={[
-        styles.detailsIntro,
-        {
-          backgroundColor: theme.semantic.color.surfaceMuted,
-          borderColor: theme.semantic.color.border
-        }
-      ]}
-    >
-      <View style={styles.detailsIntroCopy}>
-        <View style={styles.detailsIntroFolio}>
-          <ShoplyText variant="caption" color="primary">
-            02
-          </ShoplyText>
-          <View
-            style={[styles.detailsIntroRule, { backgroundColor: theme.semantic.color.primary }]}
-          />
-          <ShoplyText variant="caption" color="textMuted">
-            상세 기록
-          </ShoplyText>
-        </View>
-        <ShoplyText variant="titleLg">써본 장면의 맥락을 남겨주세요</ShoplyText>
-        <ShoplyText variant="bodyMd" color="textMuted">
-          상품 정보와 솔직한 사용 경험을 차분히 정리하면 리뷰가 완성돼요.
-        </ShoplyText>
-      </View>
-      {cover ? (
-        <View style={[styles.detailsIntroMedia, { backgroundColor: theme.semantic.color.surface }]}>
-          {cover.mediaType === "image" ? (
-            <ExpoImage
-              source={{ uri: cover.uri }}
-              style={StyleSheet.absoluteFill}
-              contentFit="cover"
-            />
-          ) : (
-            <Play
-              size={22}
-              color={theme.semantic.color.primary}
-              fill={theme.semantic.color.primary}
-            />
-          )}
-          {mediaItems.length > 1 ? (
-            <View style={styles.detailsIntroMediaCount}>
-              <ShoplyText variant="caption" style={styles.overlayText}>
-                +{mediaItems.length - 1}
-              </ShoplyText>
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-    </Animated.View>
-  );
-}
-
 function DetailsStep({
   control,
   errors,
@@ -3714,7 +3996,7 @@ function DetailsStep({
   selectedBrands: SelectedIdentity[];
   selectedMerchantSites: SelectedIdentity[];
   onRemoveIdentity: (kind: IdentityKind, id: string) => void;
-  onCommitIdentity: (kind: IdentityKind, value: string) => void | Promise<void>;
+  onCommitIdentity: (kind: IdentityKind, value: string) => boolean | Promise<boolean>;
   onSelectIdentitySuggestion: (kind: IdentityKind, identity: SelectedIdentity) => void;
   categoryOptions: CategoryOption[];
   categoryId: string | null;
@@ -3724,9 +4006,17 @@ function DetailsStep({
 }) {
   const theme = useShoplyTheme();
   const [categoryOpen, setCategoryOpen] = useState(false);
-  const [identityOpen, setIdentityOpen] = useState(false);
+  const [identityOpen, setIdentityOpen] = useState<IdentityKind | null>(null);
   const [bodyGuideOpen, setBodyGuideOpen] = useState(false);
   const disclosureConfirmed = useWatch({ control, name: "disclosureConfirmed" });
+  const productName = useWatch({ control, name: "productName" });
+  const reviewBody = useWatch({ control, name: "body" });
+  const purchasePrice = useWatch({ control, name: "purchasePrice" });
+  const detailProgress = getReviewDetailsProgress({
+    productName,
+    body: reviewBody,
+    purchasePrice
+  });
   const selectedParentCategory =
     categoryOptions.find(
       (item) => item.id === categoryId || item.children?.some((child) => child.id === categoryId)
@@ -3734,32 +4024,21 @@ function DetailsStep({
   const childCategoryOptions = selectedParentCategory?.children ?? [];
   const selectedCategory =
     childCategoryOptions.find((item) => item.id === categoryId) ?? selectedParentCategory;
-  const bodyPlaceholder = getReviewBodyPlaceholder(selectedCategory);
-  const bodyGuides = getReviewBodyGuide(selectedCategory);
-  const bodyKeywords = getReviewBodyKeywords(selectedCategory);
-  const bodyExample = getReviewBodyExample(selectedCategory);
+  const bodyGuide = getReviewBodyGuideContent(selectedCategory);
   const brandSummary = selectedBrands.map((item) => item.name).join(", ");
   const merchantSummary = selectedMerchantSites.map((item) => item.name).join(", ");
-  const identityCount = selectedBrands.length + selectedMerchantSites.length;
-  const identitySummary = [
-    brandSummary ? `브랜드 ${brandSummary}` : null,
-    merchantSummary ? `구매처 ${merchantSummary}` : null
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const fieldVisibility = getReviewDetailsFieldVisibility({
+    categoryId: categoryId ?? "",
+    brandIds: uniqueIdentityIds(selectedBrands),
+    merchantSiteIds: uniqueIdentityIds(selectedMerchantSites)
+  });
   return (
     <>
       <View style={styles.stepContent}>
-        <Animated.View entering={FadeInUp.delay(40).duration(220)} style={styles.requiredSection}>
-          <View style={styles.requiredSectionHeader}>
-            <View style={styles.requiredSectionCopy}>
-              <ShoplyText variant="titleMd">리뷰의 맥락</ShoplyText>
-              <ShoplyText variant="caption" color="textMuted">
-                상품 정보와 직접 사용한 경험을 순서대로 알려주세요.
-              </ShoplyText>
-            </View>
-          </View>
-
+        <Animated.View
+          entering={FadeInUp.delay(40).duration(220).reduceMotion(ReduceMotion.System)}
+          style={styles.requiredSection}
+        >
           <View style={styles.requiredFieldBlock}>
             <View style={styles.fieldHeading}>
               <ShoplyText variant="labelMd">카테고리</ShoplyText>
@@ -3795,11 +4074,6 @@ function DetailsStep({
                 >
                   {selectedCategory?.name ?? "카테고리를 선택해주세요"}
                 </ShoplyText>
-                {selectedCategory ? (
-                  <ShoplyText variant="caption" color="textMuted">
-                    눌러서 변경할 수 있어요
-                  </ShoplyText>
-                ) : null}
               </View>
               <ChevronRight
                 size={20}
@@ -3812,214 +4086,241 @@ function DetailsStep({
           </View>
 
           {selectedCategory ? (
-            <Animated.View entering={FadeInUp.duration(220)} style={styles.categoryDependentFields}>
+            <Animated.View
+              entering={FadeInUp.duration(220).reduceMotion(ReduceMotion.System)}
+              style={styles.categoryDependentFields}
+            >
               <View style={styles.requiredFieldBlock}>
                 <View style={styles.fieldHeading}>
-                  <ShoplyText variant="labelMd">브랜드 · 구매처</ShoplyText>
+                  <ShoplyText variant="labelMd">브랜드</ShoplyText>
                   <ShoplyText variant="caption" color="textMuted">
-                    선택
+                    필수
                   </ShoplyText>
                 </View>
-                <ShoplyText variant="caption" color="textMuted">
-                  선택 항목까지 작성하면 검색과 추천에서 노출될 가능성이 높아져요.
-                </ShoplyText>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={
-                    identitySummary
-                      ? `브랜드와 구매처 변경, 현재 ${identitySummary}`
-                      : "브랜드와 구매처 추가"
+                    brandSummary ? `브랜드 변경, 현재 ${brandSummary}` : "필수 브랜드 선택"
                   }
-                  onPress={() => setIdentityOpen(true)}
+                  onPress={() => setIdentityOpen("brand")}
                   style={({ pressed }) => [
                     styles.identityTrigger,
                     {
                       backgroundColor: pressed
                         ? theme.semantic.color.primarySoft
-                        : theme.semantic.color.surfaceMuted
+                        : selectedBrands.length
+                          ? theme.semantic.color.primarySoft
+                          : theme.semantic.color.surfaceMuted,
+                      borderColor: errors.brandIds ? theme.semantic.color.danger : "transparent"
                     }
                   ]}
                 >
                   <View style={styles.identityTriggerCopy}>
                     <ShoplyText variant="labelMd">
-                      {identityCount
-                        ? `브랜드 · 구매처 ${identityCount}개 선택`
-                        : "브랜드 · 구매처 추가"}
+                      {selectedBrands.length
+                        ? `브랜드 ${selectedBrands.length}개 선택`
+                        : "브랜드 선택"}
                     </ShoplyText>
                     <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-                      {identitySummary || "한 번에 찾아서 선택할 수 있어요"}
+                      {brandSummary || "기존 브랜드를 검색하거나 새로 입력해주세요"}
                     </ShoplyText>
                   </View>
                   <ChevronRight
                     size={20}
                     color={
-                      identityCount ? theme.semantic.color.primary : theme.semantic.color.textMuted
+                      selectedBrands.length
+                        ? theme.semantic.color.primary
+                        : theme.semantic.color.textMuted
                     }
                   />
                 </Pressable>
+                {errors.brandIds?.message ? <FieldError message={errors.brandIds.message} /> : null}
               </View>
 
-              <View style={styles.requiredFieldBlock}>
-                <View style={styles.fieldHeading}>
-                  <ShoplyText variant="labelMd">리뷰 제목</ShoplyText>
-                  <ShoplyText variant="caption" color="textMuted">
-                    필수
-                  </ShoplyText>
-                </View>
-                <Controller
-                  control={control}
-                  name="title"
-                  render={({ field: { value, onChange, onBlur } }) => (
-                    <Field
-                      value={value}
-                      onBlur={onBlur}
-                      onChangeText={onChange}
-                      placeholder="리뷰 제목을 입력해주세요"
-                      error={errors.title?.message}
-                    />
-                  )}
-                />
-              </View>
-
-              <View style={styles.requiredFieldBlock}>
-                <View style={styles.fieldHeading}>
-                  <ShoplyText variant="labelMd">리뷰 본문</ShoplyText>
-                  <ShoplyText variant="caption" color="textMuted">
-                    필수
-                  </ShoplyText>
-                </View>
-                <View
-                  style={[
-                    styles.bodyPromptCard,
-                    {
-                      backgroundColor: theme.semantic.color.surfaceMuted,
-                      borderColor: theme.semantic.color.border
-                    }
-                  ]}
+              {fieldVisibility.merchant ? (
+                <Animated.View
+                  entering={FadeInUp.duration(220).reduceMotion(ReduceMotion.System)}
+                  style={styles.requiredFieldBlock}
                 >
-                  <View style={styles.bodyPromptHeader}>
-                    <ShoplyText variant="labelMd">이 키워드를 포함해보세요</ShoplyText>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="리뷰 본문 작성 예시 보기"
-                      hitSlop={6}
-                      onPress={() => setBodyGuideOpen(true)}
-                      style={({ pressed }) => [
-                        styles.bodyExampleLink,
-                        { opacity: pressed ? 0.58 : 1 }
-                      ]}
-                    >
-                      <ShoplyText variant="labelMd" style={{ color: theme.semantic.color.primary }}>
-                        작성 예시 보기
+                  <View style={styles.fieldHeading}>
+                    <ShoplyText variant="labelMd">구매처</ShoplyText>
+                    <ShoplyText variant="caption" color="textMuted">
+                      필수
+                    </ShoplyText>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      merchantSummary ? `구매처 변경, 현재 ${merchantSummary}` : "필수 구매처 선택"
+                    }
+                    onPress={() => setIdentityOpen("merchant")}
+                    style={({ pressed }) => [
+                      styles.identityTrigger,
+                      {
+                        backgroundColor: pressed
+                          ? theme.semantic.color.primarySoft
+                          : selectedMerchantSites.length
+                            ? theme.semantic.color.primarySoft
+                            : theme.semantic.color.surfaceMuted,
+                        borderColor: errors.merchantSiteIds
+                          ? theme.semantic.color.danger
+                          : "transparent"
+                      }
+                    ]}
+                  >
+                    <View style={styles.identityTriggerCopy}>
+                      <ShoplyText variant="labelMd">
+                        {selectedMerchantSites.length
+                          ? `구매처 ${selectedMerchantSites.length}개 선택`
+                          : "구매처 선택"}
                       </ShoplyText>
-                      <ChevronRight size={16} color={theme.semantic.color.primary} />
-                    </Pressable>
-                  </View>
-                  <View style={styles.bodyKeywordWrap}>
-                    {bodyKeywords.map((keyword) => (
-                      <View
-                        key={keyword}
-                        style={[
-                          styles.bodyKeyword,
-                          {
-                            backgroundColor: theme.semantic.color.surface,
-                            borderColor: theme.semantic.color.border
-                          }
-                        ]}
-                      >
-                        <View
-                          style={[
-                            styles.bodyKeywordDot,
-                            { backgroundColor: theme.semantic.color.primary }
-                          ]}
+                      <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
+                        {merchantSummary || "구매한 스토어나 사이트를 찾아주세요"}
+                      </ShoplyText>
+                    </View>
+                    <ChevronRight
+                      size={20}
+                      color={
+                        selectedMerchantSites.length
+                          ? theme.semantic.color.primary
+                          : theme.semantic.color.textMuted
+                      }
+                    />
+                  </Pressable>
+                  {errors.merchantSiteIds?.message ? (
+                    <FieldError message={errors.merchantSiteIds.message} />
+                  ) : null}
+                </Animated.View>
+              ) : null}
+
+              {fieldVisibility.review ? (
+                <Animated.View
+                  entering={FadeInUp.duration(220).reduceMotion(ReduceMotion.System)}
+                  style={styles.reviewDetailFields}
+                >
+                  <View style={styles.requiredFieldBlock}>
+                    <View style={styles.fieldHeading}>
+                      <ShoplyText variant="labelMd">상품명</ShoplyText>
+                      <ShoplyText variant="caption" color="textMuted">
+                        필수
+                      </ShoplyText>
+                    </View>
+                    <Controller
+                      control={control}
+                      name="productName"
+                      render={({ field: { value, onChange, onBlur } }) => (
+                        <Field
+                          value={value}
+                          onBlur={onBlur}
+                          onChangeText={onChange}
+                          accessibilityLabel="상품명"
+                          placeholder="리뷰한 상품의 정확한 이름을 입력해주세요"
+                          error={errors.productName?.message}
                         />
-                        <ShoplyText variant="caption">{keyword}</ShoplyText>
-                      </View>
-                    ))}
+                      )}
+                    />
                   </View>
-                </View>
-                <Controller
-                  control={control}
-                  name="body"
-                  render={({ field: { value, onChange, onBlur } }) => (
-                    <Field
-                      value={value}
-                      onBlur={onBlur}
-                      onChangeText={onChange}
-                      placeholder={bodyPlaceholder}
-                      multiline
-                      error={errors.body?.message}
-                    />
-                  )}
-                />
-              </View>
 
-              <View style={styles.requiredFieldBlock}>
-                <View style={styles.fieldHeading}>
-                  <ShoplyText variant="labelMd">구매금액</ShoplyText>
-                  <ShoplyText variant="caption" color="textMuted">
-                    필수
-                  </ShoplyText>
-                </View>
-                <Controller
-                  control={control}
-                  name="purchasePrice"
-                  render={({ field: { value, onChange, onBlur } }) => (
-                    <Field
-                      value={value}
-                      onBlur={onBlur}
-                      onChangeText={onChange}
-                      placeholder="대략적인 금액을 입력해주세요"
-                      keyboardType="number-pad"
-                      error={errors.purchasePrice?.message}
+                  <View style={styles.requiredFieldBlock}>
+                    <View style={styles.fieldHeading}>
+                      <View style={styles.fieldHeadingLabel}>
+                        <ShoplyText variant="labelMd">리뷰 본문</ShoplyText>
+                        <ShoplyText variant="caption" color="textMuted">
+                          필수
+                        </ShoplyText>
+                      </View>
+                      <Button
+                        label="입력 가이드"
+                        accessibilityLabel="리뷰 본문 입력 가이드 열기"
+                        accessibilityHint={`${selectedCategory.name} 리뷰에 담으면 좋은 내용을 확인합니다`}
+                        variant="text"
+                        size="sm"
+                        style={styles.bodyGuideTrigger}
+                        onPress={() => {
+                          Keyboard.dismiss();
+                          setBodyGuideOpen(true);
+                        }}
+                      />
+                    </View>
+                    <Controller
+                      control={control}
+                      name="body"
+                      render={({ field: { value, onChange, onBlur } }) => (
+                        <Field
+                          value={value}
+                          onBlur={onBlur}
+                          onChangeText={onChange}
+                          accessibilityLabel="리뷰 본문"
+                          placeholder={bodyGuide.placeholder}
+                          multiline
+                          error={errors.body?.message}
+                        />
+                      )}
                     />
-                  )}
-                />
-              </View>
+                  </View>
 
-              <View style={styles.requiredFieldBlock}>
-                <View style={styles.fieldHeading}>
-                  <ShoplyText variant="labelMd">광고·협찬 여부</ShoplyText>
-                  <ShoplyText variant="caption" color="textMuted">
-                    필수
-                  </ShoplyText>
-                </View>
-                <ShoplyText variant="caption" color="textMuted">
-                  해당 없음도 직접 선택해주세요. 선택한 표기는 리뷰에 명확히 표시돼요.
-                </ShoplyText>
-                <View style={styles.chipWrap}>
-                  {disclosureOptions.map((item) => (
-                    <Chip
-                      key={item.label}
-                      label={item.label}
-                      selected={disclosureConfirmed && disclosure === item.value}
-                      onPress={() => setDisclosure(item.value)}
-                    />
-                  ))}
-                </View>
-                {errors.disclosureConfirmed?.message ? (
-                  <FieldError message={errors.disclosureConfirmed.message} />
-                ) : null}
-              </View>
+                  {detailProgress.purchasePrice ? (
+                    <Animated.View
+                      entering={FadeInUp.duration(200).reduceMotion(ReduceMotion.System)}
+                      style={styles.requiredFieldBlock}
+                    >
+                      <View style={styles.fieldHeading}>
+                        <ShoplyText variant="labelMd">구매금액</ShoplyText>
+                        <ShoplyText variant="caption" color="textMuted">
+                          필수
+                        </ShoplyText>
+                      </View>
+                      <Controller
+                        control={control}
+                        name="purchasePrice"
+                        render={({ field: { value, onChange, onBlur } }) => (
+                          <Field
+                            value={value}
+                            onBlur={onBlur}
+                            onChangeText={onChange}
+                            accessibilityLabel="구매금액"
+                            placeholder="대략적인 금액을 입력해주세요"
+                            keyboardType="number-pad"
+                            error={errors.purchasePrice?.message}
+                          />
+                        )}
+                      />
+                    </Animated.View>
+                  ) : null}
+
+                  {detailProgress.disclosure ? (
+                    <Animated.View
+                      entering={FadeInUp.duration(200).reduceMotion(ReduceMotion.System)}
+                      style={styles.requiredFieldBlock}
+                    >
+                      <View style={styles.fieldHeading}>
+                        <ShoplyText variant="labelMd">광고·협찬 여부</ShoplyText>
+                        <ShoplyText variant="caption" color="textMuted">
+                          필수
+                        </ShoplyText>
+                      </View>
+                      <ShoplyText variant="caption" color="textMuted">
+                        해당 없음도 직접 선택해주세요. 선택한 표기는 리뷰에 명확히 표시돼요.
+                      </ShoplyText>
+                      <View style={styles.chipWrap}>
+                        {disclosureOptions.map((item) => (
+                          <Chip
+                            key={item.label}
+                            label={item.label}
+                            selected={disclosureConfirmed && disclosure === item.value}
+                            onPress={() => setDisclosure(item.value)}
+                          />
+                        ))}
+                      </View>
+                      {errors.disclosureConfirmed?.message ? (
+                        <FieldError message={errors.disclosureConfirmed.message} />
+                      ) : null}
+                    </Animated.View>
+                  ) : null}
+                </Animated.View>
+              ) : null}
             </Animated.View>
-          ) : (
-            <Animated.View
-              entering={FadeIn.duration(180)}
-              accessibilityLiveRegion="polite"
-              style={[
-                styles.categoryGateHint,
-                {
-                  backgroundColor: theme.semantic.color.surfaceMuted,
-                  borderColor: theme.semantic.color.border
-                }
-              ]}
-            >
-              <ShoplyText variant="labelMd">카테고리를 먼저 선택해주세요</ShoplyText>
-              <ShoplyText variant="caption" color="textMuted">
-                선택한 카테고리에 맞는 리뷰 작성 항목을 이어서 보여드릴게요.
-              </ShoplyText>
-            </Animated.View>
-          )}
+          ) : null}
         </Animated.View>
       </View>
 
@@ -4128,9 +4429,9 @@ function DetailsStep({
       </Modal>
 
       <KeyboardAwareBottomSheet
-        visible={identityOpen}
-        accessibilityLabel="브랜드와 구매처 입력 닫기"
-        onClose={() => setIdentityOpen(false)}
+        visible={Boolean(identityOpen)}
+        accessibilityLabel={`${identityOpen === "brand" ? "브랜드" : "구매처"} 입력 닫기`}
+        onClose={() => setIdentityOpen(null)}
         contentStyle={[
           styles.detailsMetaSheet,
           { backgroundColor: theme.semantic.color.surface },
@@ -4142,15 +4443,17 @@ function DetailsStep({
         />
         <View style={styles.sheetHeader}>
           <View style={{ flex: 1 }}>
-            <ShoplyText variant="titleMd">브랜드 · 구매처</ShoplyText>
+            <ShoplyText variant="titleMd">
+              {identityOpen === "brand" ? "브랜드 선택" : "구매처 선택"}
+            </ShoplyText>
             <ShoplyText variant="caption" color="textMuted">
-              상품을 더 정확히 찾을 수 있도록 알고 있는 정보를 적어주세요.
+              등록된 {identityOpen === "brand" ? "브랜드" : "구매처"}를 먼저 찾아드려요.
             </ShoplyText>
           </View>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="브랜드와 구매처 입력 닫기"
-            onPress={() => setIdentityOpen(false)}
+            accessibilityLabel={`${identityOpen === "brand" ? "브랜드" : "구매처"} 입력 닫기`}
+            onPress={() => setIdentityOpen(null)}
             style={({ pressed }) => [
               styles.sheetCloseButton,
               {
@@ -4169,160 +4472,33 @@ function DetailsStep({
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.detailsMetaContent}
         >
-          <View style={[styles.identityTip, { backgroundColor: theme.semantic.color.primarySoft }]}>
-            <ShoplyText variant="labelMd">추천을 먼저 확인해보세요</ShoplyText>
-            <ShoplyText variant="caption" color="textMuted">
-              입력하면 등록된 항목을 바로 찾아드려요. 같은 항목이 없다면 입력한 이름으로 추가하면
-              돼요.
-            </ShoplyText>
-          </View>
-          <MultiIdentityInput
-            kind="brand"
-            label="브랜드"
-            placeholder="브랜드명을 입력해주세요"
-            selected={selectedBrands}
-            onRemove={(id) => onRemoveIdentity("brand", id)}
-            onCommit={(value) => onCommitIdentity("brand", value)}
-            onSelectSuggestion={(identity) => onSelectIdentitySuggestion("brand", identity)}
-          />
-          <MultiIdentityInput
-            kind="merchant"
-            label="구매처"
-            placeholder="구매한 스토어나 사이트를 입력해주세요"
-            selected={selectedMerchantSites}
-            onRemove={(id) => onRemoveIdentity("merchant", id)}
-            onCommit={(value) => onCommitIdentity("merchant", value)}
-            onSelectSuggestion={(identity) => onSelectIdentitySuggestion("merchant", identity)}
-          />
+          {identityOpen ? (
+            <MultiIdentityInput
+              key={identityOpen}
+              kind={identityOpen}
+              label={identityOpen === "brand" ? "브랜드" : "구매처"}
+              placeholder={
+                identityOpen === "brand"
+                  ? "브랜드명을 검색해주세요"
+                  : "스토어·사이트명을 검색해주세요"
+              }
+              selected={identityOpen === "brand" ? selectedBrands : selectedMerchantSites}
+              onRemove={(id) => onRemoveIdentity(identityOpen, id)}
+              onCommit={(value) => onCommitIdentity(identityOpen, value)}
+              onSelectSuggestion={(identity) => onSelectIdentitySuggestion(identityOpen, identity)}
+              onComplete={() => setIdentityOpen(null)}
+            />
+          ) : null}
         </ScrollView>
       </KeyboardAwareBottomSheet>
 
-      <Modal
+      <ReviewBodyGuideSheet
         visible={bodyGuideOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setBodyGuideOpen(false)}
-      >
-        <View style={styles.sheetRoot}>
-          <Pressable style={styles.sheetBackdrop} onPress={() => setBodyGuideOpen(false)} />
-          <View
-            style={[
-              styles.bodyGuideSheet,
-              { backgroundColor: theme.semantic.color.surface },
-              theme.semantic.shadow.overlay
-            ]}
-          >
-            <View
-              style={[styles.sheetHandle, { backgroundColor: theme.semantic.color.borderStrong }]}
-            />
-            <View style={styles.sheetHeader}>
-              <View style={{ flex: 1 }}>
-                <ShoplyText variant="titleMd">리뷰 본문 작성 가이드</ShoplyText>
-                <ShoplyText variant="caption" color="textMuted">
-                  핵심 키워드와 가이드를 따를수록 노출 가능성이 높아져요.
-                </ShoplyText>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="리뷰 본문 작성 가이드 닫기"
-                onPress={() => setBodyGuideOpen(false)}
-                style={({ pressed }) => [
-                  styles.sheetCloseButton,
-                  {
-                    backgroundColor: theme.semantic.color.surfaceMuted,
-                    opacity: pressed ? 0.64 : 1
-                  }
-                ]}
-              >
-                <X size={19} color={theme.semantic.color.text} />
-              </Pressable>
-            </View>
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={styles.bodyGuideSheetContent}
-            >
-              <View style={styles.bodyGuideSection}>
-                <ShoplyText variant="labelMd">핵심 키워드</ShoplyText>
-                <View style={styles.bodyKeywordWrap}>
-                  {bodyKeywords.map((keyword) => (
-                    <View
-                      key={keyword}
-                      style={[
-                        styles.bodyKeyword,
-                        {
-                          backgroundColor: theme.semantic.color.surfaceMuted,
-                          borderColor: theme.semantic.color.border
-                        }
-                      ]}
-                    >
-                      <View
-                        style={[
-                          styles.bodyKeywordDot,
-                          { backgroundColor: theme.semantic.color.primary }
-                        ]}
-                      />
-                      <ShoplyText variant="caption">{keyword}</ShoplyText>
-                    </View>
-                  ))}
-                </View>
-              </View>
-              <View style={styles.bodyGuideSection}>
-                <ShoplyText variant="labelMd">이 순서로 적어보세요</ShoplyText>
-                <View style={styles.bodyGuideList}>
-                  {bodyGuides.map((guide, index) => (
-                    <View key={guide} style={styles.bodyGuideItem}>
-                      <View
-                        style={[
-                          styles.bodyGuideNumber,
-                          { backgroundColor: theme.semantic.color.primarySoft }
-                        ]}
-                      >
-                        <ShoplyText
-                          variant="caption"
-                          style={{ color: theme.semantic.color.primary }}
-                        >
-                          {index + 1}
-                        </ShoplyText>
-                      </View>
-                      <ShoplyText variant="bodyMd" style={styles.bodyGuideText}>
-                        {guide}
-                      </ShoplyText>
-                    </View>
-                  ))}
-                </View>
-              </View>
-              <View style={styles.bodyGuideSection}>
-                <ShoplyText variant="labelMd">작성 예시</ShoplyText>
-                <View
-                  style={[
-                    styles.bodyExampleCard,
-                    { backgroundColor: theme.semantic.color.surfaceMuted }
-                  ]}
-                >
-                  <ShoplyText variant="bodyMd">{bodyExample}</ShoplyText>
-                </View>
-                <ShoplyText variant="caption" color="textMuted">
-                  예시는 문장 흐름만 참고하고, 실제 사용 경험에 맞게 작성해주세요.
-                </ShoplyText>
-              </View>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+        categoryName={selectedCategory?.name ?? "상품"}
+        content={bodyGuide}
+        onClose={() => setBodyGuideOpen(false)}
+      />
     </>
-  );
-}
-
-function FieldError({ message }: { message: string }) {
-  const theme = useShoplyTheme();
-
-  return (
-    <ShoplyText
-      variant="caption"
-      style={[styles.fieldError, { color: theme.semantic.color.danger }]}
-    >
-      {message}
-    </ShoplyText>
   );
 }
 
@@ -4398,67 +4574,6 @@ function PostPublishPurchaseProofSheet({
   );
 }
 
-function Field({
-  error,
-  focusScale = true,
-  ...props
-}: TextInputProps & { error?: string; focusScale?: boolean }) {
-  const theme = useShoplyTheme();
-  const [focused, setFocused] = useState(false);
-  const scale = useSharedValue(1);
-
-  useEffect(() => {
-    scale.value = withSpring(focused && focusScale ? 1.012 : 1, {
-      damping: 14,
-      stiffness: 240
-    });
-  }, [focusScale, focused, scale]);
-
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }]
-  }));
-
-  return (
-    <View style={styles.fieldBlock}>
-      <Animated.View
-        style={[
-          styles.field,
-          {
-            backgroundColor: theme.component.input.background,
-            borderColor: error
-              ? theme.semantic.color.danger
-              : focused
-                ? theme.semantic.color.primary
-                : theme.component.input.border
-          },
-          animatedStyle
-        ]}
-      >
-        <TextInput
-          {...props}
-          onBlur={(event) => {
-            setFocused(false);
-            props.onBlur?.(event);
-          }}
-          onFocus={(event) => {
-            setFocused(true);
-            props.onFocus?.(event);
-          }}
-          placeholderTextColor={theme.component.input.placeholder}
-          style={[
-            styles.input,
-            {
-              color: theme.component.input.text,
-              minHeight: props.multiline ? 132 : 44
-            }
-          ]}
-        />
-      </Animated.View>
-      {error ? <FieldError message={error} /> : null}
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
   mediaEditorScreen: {
     flex: 1
@@ -4482,6 +4597,20 @@ const styles = StyleSheet.create({
     minWidth: 58,
     paddingHorizontal: 8
   },
+  mediaHeaderSide: {
+    width: 72
+  },
+  mediaHeaderSideStart: {
+    alignItems: "flex-start"
+  },
+  mediaHeaderSideEnd: {
+    alignItems: "flex-end"
+  },
+  mediaHeaderCenter: {
+    alignItems: "center",
+    flex: 1,
+    minWidth: 0
+  },
   mediaBackButton: {
     alignItems: "center",
     backgroundColor: "transparent",
@@ -4489,6 +4618,17 @@ const styles = StyleSheet.create({
     height: 44,
     justifyContent: "center",
     width: 44
+  },
+  mediaStepBadge: {
+    alignItems: "center",
+    backgroundColor: "rgba(255, 255, 255, 0.1)",
+    borderColor: "rgba(255, 255, 255, 0.16)",
+    borderRadius: 999,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    gap: 7,
+    minHeight: 34,
+    paddingHorizontal: 10
   },
   mediaCanvasSlot: {
     alignItems: "center",
@@ -4524,7 +4664,7 @@ const styles = StyleSheet.create({
   mediaBottomOverlay: {
     backgroundColor: "#050507",
     gap: 6,
-    paddingHorizontal: 10,
+    paddingHorizontal: mediaBottomHorizontalInset,
     paddingTop: 4
   },
   cameraFallback: {
@@ -4575,9 +4715,21 @@ const styles = StyleSheet.create({
   captureControls: {
     alignItems: "center",
     flexDirection: "row",
-    justifyContent: "space-between",
     minHeight: 66,
-    paddingHorizontal: 16
+    paddingHorizontal: 16,
+    position: "relative"
+  },
+  captureSideSlot: {
+    bottom: 0,
+    justifyContent: "center",
+    position: "absolute",
+    top: 0
+  },
+  captureSideSlotStart: {
+    left: 16
+  },
+  captureSideSlotEnd: {
+    right: 16
   },
   galleryControl: {
     alignItems: "center",
@@ -4596,9 +4748,11 @@ const styles = StyleSheet.create({
     borderColor: "rgba(255, 255, 255, 0.92)",
     borderRadius: 999,
     borderWidth: 4,
-    height: 60,
+    height: captureButtonSize,
     justifyContent: "center",
-    width: 60
+    position: "absolute",
+    width: captureButtonSize,
+    zIndex: 1
   },
   captureButtonDisabled: {
     opacity: 0.48
@@ -4698,10 +4852,9 @@ const styles = StyleSheet.create({
   },
   captureTextSticker: {
     alignItems: "center",
-    backgroundColor: "transparent",
-    borderRadius: 8,
+    borderRadius: 10,
     justifyContent: "center",
-    paddingHorizontal: 4,
+    paddingHorizontal: 6,
     position: "absolute",
     overflow: "visible"
   },
@@ -4982,8 +5135,8 @@ const styles = StyleSheet.create({
   },
   detailsStickyHeader: {
     marginHorizontal: -16,
-    paddingHorizontal: 16,
-    paddingVertical: 4
+    paddingBottom: 4,
+    paddingHorizontal: 16
   },
   detailsBackButton: {
     alignItems: "center",
@@ -4996,47 +5149,10 @@ const styles = StyleSheet.create({
     gap: 2,
     minWidth: 0
   },
-  detailsIntro: {
-    alignItems: "stretch",
-    borderRadius: 20,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    gap: 14,
-    padding: 16
-  },
-  detailsIntroCopy: {
-    flex: 1,
-    gap: 7,
-    justifyContent: "center",
-    minWidth: 0
-  },
-  detailsIntroFolio: {
+  detailsHeaderTitleRow: {
     alignItems: "center",
     flexDirection: "row",
-    gap: 7
-  },
-  detailsIntroMedia: {
-    alignItems: "center",
-    borderRadius: 14,
-    height: 104,
-    justifyContent: "center",
-    overflow: "hidden",
-    width: 82
-  },
-  detailsIntroMediaCount: {
-    alignItems: "center",
-    backgroundColor: "rgba(5, 5, 7, 0.68)",
-    borderRadius: 999,
-    bottom: 7,
-    minWidth: 28,
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    position: "absolute",
-    right: 7
-  },
-  detailsIntroRule: {
-    height: StyleSheet.hairlineWidth,
-    width: 22
+    gap: 8
   },
   stepContent: {
     gap: 14
@@ -5044,24 +5160,11 @@ const styles = StyleSheet.create({
   categoryDependentFields: {
     gap: 16
   },
-  categoryGateHint: {
-    borderRadius: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 5,
-    padding: 16
+  reviewDetailFields: {
+    gap: 16
   },
   requiredSection: {
     gap: 16
-  },
-  requiredSectionHeader: {
-    alignItems: "center",
-    flexDirection: "row",
-    gap: 12
-  },
-  requiredSectionCopy: {
-    flex: 1,
-    gap: 3,
-    minWidth: 0
   },
   requiredProgress: {
     alignItems: "center",
@@ -5078,6 +5181,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexDirection: "row",
     justifyContent: "space-between"
+  },
+  fieldHeadingLabel: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8
+  },
+  bodyGuideTrigger: {
+    minHeight: 44,
+    paddingHorizontal: 6,
+    paddingVertical: 8
   },
   categoryTrigger: {
     alignItems: "center",
@@ -5112,6 +5225,7 @@ const styles = StyleSheet.create({
   identityTrigger: {
     alignItems: "center",
     borderRadius: 18,
+    borderWidth: 1,
     flexDirection: "row",
     gap: 10,
     minHeight: 64,
@@ -5122,41 +5236,6 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 3,
     minWidth: 0
-  },
-  bodyPromptCard: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 16,
-    gap: 10,
-    padding: 14
-  },
-  bodyPromptHeader: {
-    alignItems: "center",
-    flexDirection: "row",
-    justifyContent: "space-between"
-  },
-  bodyKeywordWrap: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 6
-  },
-  bodyKeyword: {
-    alignItems: "center",
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6
-  },
-  bodyKeywordDot: {
-    borderRadius: 999,
-    height: 5,
-    width: 5
-  },
-  bodyExampleLink: {
-    alignItems: "center",
-    flexDirection: "row",
-    minHeight: 32
   },
   metadataTrigger: {
     alignItems: "center",
@@ -5212,83 +5291,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingTop: 4
   },
-  bodyGuideSheet: {
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    gap: 14,
-    maxHeight: "82%",
-    padding: 16,
-    paddingBottom: 28,
-    paddingTop: 10
-  },
-  bodyGuideSheetContent: {
-    gap: 22,
-    paddingBottom: 18
-  },
-  bodyGuideSection: {
-    gap: 10
-  },
-  bodyGuideNumber: {
-    alignItems: "center",
-    borderRadius: 999,
-    height: 24,
-    justifyContent: "center",
-    width: 24
-  },
-  bodyExampleCard: {
-    borderRadius: 16,
-    padding: 16
-  },
-  fieldBlock: {
-    gap: 5
-  },
-  fieldError: {
-    marginLeft: 4
-  },
-  field: {
-    alignItems: "center",
-    borderRadius: 12,
-    borderWidth: 1,
-    flexDirection: "row",
-    gap: 8,
-    paddingHorizontal: 12
-  },
-  input: {
-    flex: 1,
-    fontSize: 15,
-    paddingVertical: 10,
-    textAlignVertical: "top"
-  },
   chipWrap: {
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 8
-  },
-  bodyGuide: {
-    borderRadius: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    gap: 10,
-    padding: 12
-  },
-  bodyGuideHeader: {
-    gap: 2
-  },
-  bodyGuideList: {
-    gap: 7
-  },
-  bodyGuideItem: {
-    alignItems: "flex-start",
-    flexDirection: "row",
-    gap: 8
-  },
-  bodyGuideDot: {
-    borderRadius: 999,
-    height: 5,
-    marginTop: 7,
-    width: 5
-  },
-  bodyGuideText: {
-    flex: 1
   },
   identityInputBlock: {
     gap: 8
@@ -5336,11 +5342,6 @@ const styles = StyleSheet.create({
     maxWidth: "100%",
     minHeight: 34,
     paddingHorizontal: 11
-  },
-  identityTip: {
-    borderRadius: 14,
-    gap: 4,
-    padding: 13
   },
   linkList: {
     flexDirection: "row",

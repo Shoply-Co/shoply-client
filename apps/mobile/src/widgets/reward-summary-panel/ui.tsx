@@ -346,6 +346,7 @@ const styles = StyleSheet.create({
   chartHeader: {
     alignItems: "flex-start",
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: 12,
     justifyContent: "space-between"
   },

@@ -1,6 +1,6 @@
 import type * as ImagePicker from "expo-image-picker";
-import { Platform } from "react-native";
 import { apiRequest } from "@/shared/api/client";
+import { appendMultipartFile } from "@/shared/api/multipart-file";
 import { resolveProfileImageUploadMetadata } from "../lib/profile-image-metadata";
 
 export interface ProfileImageUploadInput {
@@ -21,16 +21,12 @@ export async function uploadProfileImage(image: ProfileImageUploadInput) {
     fallbackFileName: image.file?.name
   });
 
-  if (Platform.OS === "web") {
-    if (!image.file) throw new Error("프로필 이미지를 다시 선택해주세요.");
-    appendFormData(formData, "file", image.file, fileName);
-  } else {
-    appendFormData(formData, "file", {
-      uri: image.uri,
-      name: fileName,
-      type: mimeType
-    });
-  }
+  await appendMultipartFile(formData, "file", {
+    uri: image.uri,
+    file: image.file,
+    fileName,
+    mimeType
+  });
   formData.append("fileName", fileName);
 
   const result = await apiRequest<ProfileImageUploadResult>("/uploads/profile-images", {
@@ -39,12 +35,4 @@ export async function uploadProfileImage(image: ProfileImageUploadInput) {
   });
   if (!result.publicUrl) throw new Error("프로필 이미지 업로드 주소를 받지 못했어요.");
   return result;
-}
-
-function appendFormData(formData: FormData, name: string, value: unknown, fileName?: string) {
-  (
-    formData as unknown as {
-      append(fieldName: string, fieldValue: unknown, appendedFileName?: string): void;
-    }
-  ).append(name, value, fileName);
 }

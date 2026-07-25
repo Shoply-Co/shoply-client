@@ -2,6 +2,7 @@ import { Image as ExpoImage } from "expo-image";
 import { ReactNode, useState } from "react";
 import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
+import { ChevronRight, X } from "lucide-react-native";
 import {
   Alert,
   ActivityIndicator,
@@ -11,34 +12,114 @@ import {
   TextInput,
   View
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
 import {
   Button,
   KeyboardAwareBottomSheet,
   ShoplyText,
   useShoplyTheme
 } from "@shoply/design-system";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useSession } from "@/app/providers/session-provider";
-import { AccountOverviewSuspenseBoundary, useSuspenseAccountOverview } from "@/entities/user";
+import { requestAccountSupport, useAccountOverview } from "@/entities/user";
 import {
   ACCOUNT_DELETION_CONFIRMATION,
   deactivateAccount,
   deleteAccount,
   type AccountDeactivationDuration
 } from "@/features/account-lifecycle";
-import { apiRequest } from "@/shared/api/client";
+import { ProfileAvatarFallback } from "@/shared/ui/profile-avatar-fallback";
+import { useScrollResponsiveChrome } from "@/shared/ui/scroll-responsive-chrome";
 
-const accountMenu = [
-  { title: "내 계정정보 설정", route: "/account/edit" },
-  { title: "맞춤 필터 설정", route: "/account/filters" },
-  { title: "프로필", kind: "profile" },
-  { title: "방문한 게시글", route: "/activity?type=viewed" },
-  { title: "보관한 게시글", route: "/activity?type=saved" },
-  { title: "좋아요한 게시글", route: "/activity?type=liked" },
-  { title: "리워드 내역", route: "/rewards" },
-  { title: "지급정보", route: "/payout/profile" },
-  { title: "약관 및 개인정보 동의", route: "/policies/consents" }
-] as const;
+type AccountMenuAction = "profile" | "support" | "deactivate" | "delete" | "logout";
+
+interface AccountMenuItem {
+  title: string;
+  route?: string;
+  action?: AccountMenuAction;
+  tone?: "danger";
+}
+
+interface AccountMenuSection {
+  title: string;
+  items: AccountMenuItem[];
+}
+
+const accountMenuSections: AccountMenuSection[] = [
+  {
+    title: "내 설정",
+    items: [
+      {
+        title: "공개 프로필",
+        action: "profile"
+      },
+      {
+        title: "매거진 설정",
+        route: "/account/selections"
+      },
+      {
+        title: "맞춤 필터 설정",
+        route: "/account/filters"
+      }
+    ]
+  },
+  {
+    title: "내 활동",
+    items: [
+      {
+        title: "방문한 게시글",
+        route: "/activity?type=viewed"
+      },
+      {
+        title: "보관한 게시글",
+        route: "/activity?type=saved"
+      },
+      {
+        title: "좋아요한 게시글",
+        route: "/activity?type=liked"
+      },
+      {
+        title: "리워드 내역",
+        route: "/rewards"
+      },
+      {
+        title: "지급정보",
+        route: "/payout/profile"
+      }
+    ]
+  },
+  {
+    title: "안심 설정",
+    items: [
+      {
+        title: "약관 및 개인정보 동의",
+        route: "/policies/consents"
+      },
+      {
+        title: "문의 및 계정 지원",
+        action: "support"
+      }
+    ]
+  },
+  {
+    title: "계정 관리",
+    items: [
+      {
+        title: "계정 비활성화",
+        action: "deactivate"
+      },
+      {
+        title: "회원 탈퇴",
+        action: "delete",
+        tone: "danger"
+      },
+      {
+        title: "로그아웃",
+        action: "logout",
+        tone: "danger"
+      }
+    ]
+  }
+];
 
 const deactivationOptions: Array<{
   value: AccountDeactivationDuration;
@@ -53,6 +134,7 @@ const deactivationOptions: Array<{
 
 export function MyProfilePage() {
   const { user } = useSession();
+  const accountQuery = useAccountOverview(Boolean(user));
 
   if (!user) {
     return (
@@ -67,28 +149,32 @@ export function MyProfilePage() {
     );
   }
 
-  return (
-    <AccountOverviewSuspenseBoundary
-      fallback={
+  if (accountQuery.isPending || !accountQuery.data) {
+    if (accountQuery.isError) {
+      return (
         <MyProfileFrame>
-          <AccountLoadingPanel />
+          <AccountErrorPanel onRetry={() => void accountQuery.refetch()} />
         </MyProfileFrame>
-      }
-      errorFallback={(retry) => (
-        <MyProfileFrame>
-          <AccountErrorPanel onRetry={retry} />
-        </MyProfileFrame>
-      )}
-    >
-      <MyProfileAuthenticated />
-    </AccountOverviewSuspenseBoundary>
-  );
+      );
+    }
+
+    return (
+      <MyProfileFrame>
+        <AccountLoadingPanel />
+      </MyProfileFrame>
+    );
+  }
+
+  return <MyProfileAuthenticated account={accountQuery.data} />;
 }
 
-function MyProfileAuthenticated() {
+function MyProfileAuthenticated({
+  account
+}: {
+  account: NonNullable<ReturnType<typeof useAccountOverview>["data"]>;
+}) {
   const theme = useShoplyTheme();
   const { user, logout } = useSession();
-  const { data: account } = useSuspenseAccountOverview();
   const publicProfileRoute = account.me.id;
   const [deactivationOpen, setDeactivationOpen] = useState(false);
   const [deactivationDuration, setDeactivationDuration] =
@@ -104,17 +190,9 @@ function MyProfileAuthenticated() {
     }
 
     try {
-      await apiRequest("/users/me/events", {
-        method: "POST",
-        body: JSON.stringify({
-          eventType: "account_support_open",
-          targetType: "account_settings",
-          targetId: account?.me.id ?? user.id,
-          sessionId: `profile-${user.id}`,
-          clientEventId: `account-support-${Date.now()}`,
-          sourceSurface: "my_profile",
-          payload: { title: "문의 및 계정 지원" }
-        })
+      await requestAccountSupport({
+        userId: user.id,
+        targetId: account?.me.id ?? user.id
       });
       Alert.alert("문의 및 계정 지원", "요청을 접수했어요.");
     } catch (error) {
@@ -178,24 +256,51 @@ function MyProfileAuthenticated() {
     }
   };
 
+  const openMenuItem = (item: AccountMenuItem) => {
+    if (item.route) {
+      router.push(item.route as Parameters<typeof router.push>[0]);
+      return;
+    }
+
+    switch (item.action) {
+      case "profile":
+        router.push({
+          pathname: "/profile/[userId]",
+          params: { userId: publicProfileRoute }
+        });
+        break;
+      case "support":
+        void openSupport();
+        break;
+      case "deactivate":
+        setDeactivationOpen(true);
+        break;
+      case "delete":
+        setDeletionOpen(true);
+        break;
+      case "logout":
+        void logout();
+        break;
+    }
+  };
+
   return (
     <>
       <MyProfileFrame>
-        <View
-          style={[styles.accountSummary, { backgroundColor: theme.semantic.color.surfaceMuted }]}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="계정 정보 수정"
+          onPress={() => router.push("/account/edit")}
+          style={({ pressed }) => [
+            styles.accountSummary,
+            {
+              backgroundColor: theme.semantic.color.surfaceMuted,
+              borderColor: theme.semantic.color.border,
+              opacity: pressed ? 0.72 : 1
+            }
+          ]}
         >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="프로필 이미지 수정"
-            onPress={() => router.push("/account/edit")}
-            style={({ pressed }) => [
-              styles.profileAvatar,
-              {
-                backgroundColor: theme.semantic.color.primarySoft,
-                opacity: pressed ? 0.82 : 1
-              }
-            ]}
-          >
+          <View style={[styles.profileAvatar, { backgroundColor: theme.semantic.color.surface }]}>
             {account.profile?.profileImageUrl ? (
               <ExpoImage
                 source={{ uri: account.profile.profileImageUrl }}
@@ -203,50 +308,18 @@ function MyProfileAuthenticated() {
                 contentFit="cover"
               />
             ) : (
-              <ShoplyText variant="titleMd" color="primary">
-                {(account.profile?.nickname ?? "S").slice(0, 1).toUpperCase()}
-              </ShoplyText>
+              <ProfileAvatarFallback size={32} />
             )}
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="계정정보 수정"
-            onPress={() => router.push("/account/edit")}
-            style={({ pressed }) => ({ flex: 1, opacity: pressed ? 0.72 : 1 })}
-          >
-            <ShoplyText variant="titleMd" numberOfLines={1}>
-              {account.profile?.nickname ?? "Shoply 사용자"}
-            </ShoplyText>
-            <ShoplyText variant="caption" color="textMuted">
-              사진과 닉네임을 눌러 수정할 수 있어요.
-            </ShoplyText>
-          </Pressable>
-        </View>
+          </View>
+          <View style={styles.accountSummaryCopy}>
+            <ShoplyText variant="labelLg">계정 정보</ShoplyText>
+          </View>
+          <ChevronRight size={19} color={theme.semantic.color.textMuted} />
+        </Pressable>
 
-        <View style={styles.menuList}>
-          {accountMenu.map((item) => {
-            return (
-              <MenuRow
-                key={item.title}
-                title={item.title}
-                onPress={() => {
-                  if ("kind" in item) {
-                    router.push({
-                      pathname: "/profile/[userId]",
-                      params: { userId: publicProfileRoute }
-                    });
-                    return;
-                  }
-                  router.push(item.route as Parameters<typeof router.push>[0]);
-                }}
-              />
-            );
-          })}
-          <MenuRow title="문의 및 계정 지원" onPress={() => void openSupport()} />
-          <MenuRow title="계정 비활성화" onPress={() => setDeactivationOpen(true)} />
-          <MenuRow title="회원 탈퇴" tone="danger" onPress={() => setDeletionOpen(true)} />
-          <MenuRow title="로그아웃" tone="danger" onPress={logout} />
-        </View>
+        {accountMenuSections.map((section) => (
+          <MenuSection key={section.title} section={section} onPressItem={openMenuItem} />
+        ))}
       </MyProfileFrame>
       <AccountDeactivationModal
         visible={deactivationOpen}
@@ -277,15 +350,23 @@ function MyProfileAuthenticated() {
 
 function MyProfileFrame({ children }: { children: ReactNode }) {
   const theme = useShoplyTheme();
+  const scrollMotion = useScrollResponsiveChrome();
 
   return (
     <SafeAreaView
       style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
       edges={["top"]}
     >
-      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        onScroll={(event) => {
+          scrollMotion?.reportScrollOffset(event.nativeEvent.contentOffset.y);
+        }}
+        scrollEventThrottle={16}
+        showsVerticalScrollIndicator={false}
+      >
         <View style={styles.header}>
-          <ShoplyText variant="titleLg">개인정보</ShoplyText>
+          <ShoplyText variant="displaySm">내 계정</ShoplyText>
         </View>
         {children}
       </ScrollView>
@@ -329,24 +410,41 @@ function AccountDeactivationModal({
   onSubmit: () => void;
 }) {
   const theme = useShoplyTheme();
+  const insets = useSafeAreaInsets();
 
   return (
     <KeyboardAwareBottomSheet
       visible={visible}
-      animationType="fade"
+      animationType="slide"
       accessibilityLabel="계정 비활성화 닫기"
       onClose={onClose}
       backdropStyle={{ backgroundColor: theme.semantic.color.mediaScrimStrong }}
-      contentStyle={[styles.modalPanel, { backgroundColor: theme.semantic.color.surfaceElevated }]}
+      contentStyle={[
+        styles.modalPanel,
+        {
+          backgroundColor: theme.semantic.color.surfaceElevated,
+          paddingBottom: Math.max(insets.bottom, 20)
+        }
+      ]}
     >
-      <View style={styles.modalHeader}>
-        <ShoplyText variant="titleMd">계정 비활성화</ShoplyText>
-        <ShoplyText variant="bodyMd" color="textMuted">
-          선택한 기간 동안 로그인과 계정 활동이 중지됩니다.
+      <SheetHandle />
+      <AccountActionSheetHeader
+        title="잠시 쉬어갈까요?"
+        body="선택한 기간 동안 로그인과 계정 활동을 멈춰둘 수 있어요."
+        disabled={submitting}
+        onClose={onClose}
+      />
+
+      <View style={[styles.sheetNotice, { backgroundColor: theme.semantic.color.surfaceMuted }]}>
+        <ShoplyText variant="caption" color="textMuted" style={styles.noticeCopy}>
+          기간이 끝나기 전에도 다시 로그인하면 계정을 재활성화할 수 있어요.
         </ShoplyText>
       </View>
 
       <View style={styles.optionList}>
+        <ShoplyText variant="labelMd" color="textMuted" style={styles.fieldLabel}>
+          쉬어갈 기간
+        </ShoplyText>
         {deactivationOptions.map((option) => {
           const selected = option.value === selectedDuration;
 
@@ -354,17 +452,21 @@ function AccountDeactivationModal({
             <Pressable
               key={option.value}
               accessibilityRole="radio"
+              accessibilityLabel={`${option.label}, ${option.description}`}
               accessibilityState={{ checked: selected }}
-              onPress={() => onSelect(option.value)}
+              disabled={submitting}
+              onPress={() => {
+                void Haptics.selectionAsync();
+                onSelect(option.value);
+              }}
               style={({ pressed }) => [
                 styles.durationOption,
                 {
                   backgroundColor: selected
                     ? theme.semantic.color.primarySoft
-                    : pressed
-                      ? theme.semantic.color.surfaceMuted
-                      : theme.semantic.color.surface,
-                  borderColor: selected ? theme.semantic.color.primary : theme.semantic.color.border
+                    : theme.semantic.color.surfaceMuted,
+                  borderColor: selected ? theme.semantic.color.primary : "transparent",
+                  opacity: submitting ? 0.56 : pressed ? 0.72 : 1
                 }
               ]}
             >
@@ -374,11 +476,19 @@ function AccountDeactivationModal({
                   {
                     borderColor: selected
                       ? theme.semantic.color.primary
-                      : theme.semantic.color.borderStrong,
-                    backgroundColor: selected ? theme.semantic.color.primary : "transparent"
+                      : theme.semantic.color.borderStrong
                   }
                 ]}
-              />
+              >
+                {selected ? (
+                  <View
+                    style={[
+                      styles.radioDotInner,
+                      { backgroundColor: theme.semantic.color.primary }
+                    ]}
+                  />
+                ) : null}
+              </View>
               <View style={styles.optionCopy}>
                 <ShoplyText variant="labelLg">{option.label}</ShoplyText>
                 <ShoplyText variant="caption" color="textMuted">
@@ -392,8 +502,8 @@ function AccountDeactivationModal({
 
       <View style={styles.modalActions}>
         <Button
-          label="취소"
-          variant="secondary"
+          label="계속 이용하기"
+          variant="tertiary"
           style={styles.modalActionButton}
           disabled={submitting}
           onPress={onClose}
@@ -426,40 +536,58 @@ function AccountDeletionModal({
   onSubmit: () => void;
 }) {
   const theme = useShoplyTheme();
+  const insets = useSafeAreaInsets();
+  const [inputFocused, setInputFocused] = useState(false);
   const ready = confirmationText.trim() === ACCOUNT_DELETION_CONFIRMATION;
 
   return (
     <KeyboardAwareBottomSheet
       visible={visible}
-      animationType="fade"
+      animationType="slide"
       accessibilityLabel="회원 탈퇴 닫기"
       onClose={onClose}
       backdropStyle={{ backgroundColor: theme.semantic.color.mediaScrimStrong }}
-      contentStyle={[styles.modalPanel, { backgroundColor: theme.semantic.color.surfaceElevated }]}
+      contentStyle={[
+        styles.modalPanel,
+        {
+          backgroundColor: theme.semantic.color.surfaceElevated,
+          paddingBottom: Math.max(insets.bottom, 20)
+        }
+      ]}
     >
-      <View style={styles.modalHeader}>
-        <ShoplyText variant="titleMd" color="danger">
-          회원 탈퇴
-        </ShoplyText>
-        <ShoplyText variant="bodyMd" color="textMuted">
-          탈퇴하면 계정이 즉시 비활성화되고 로그인 세션이 종료됩니다.
-        </ShoplyText>
-      </View>
+      <SheetHandle />
+      <AccountActionSheetHeader
+        title="회원 탈퇴"
+        body="탈퇴 처리는 즉시 적용되며 현재 로그인 세션이 종료돼요. 작성한 콘텐츠는 운영 정책에 따라 처리돼요."
+        disabled={submitting}
+        onClose={onClose}
+      />
 
       <View style={styles.confirmBlock}>
-        <ShoplyText variant="labelMd">{ACCOUNT_DELETION_CONFIRMATION}</ShoplyText>
+        <ShoplyText variant="labelMd">확인 문구</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          탈퇴하려면 “{ACCOUNT_DELETION_CONFIRMATION}”를 입력해주세요.
+        </ShoplyText>
         <TextInput
           accessibilityLabel="회원 탈퇴 확인 문구"
+          accessibilityHint={`“${ACCOUNT_DELETION_CONFIRMATION}”를 입력하세요.`}
           autoCapitalize="none"
           autoCorrect={false}
           editable={!submitting}
+          onBlur={() => setInputFocused(false)}
           onChangeText={onChangeConfirmation}
-          placeholder={ACCOUNT_DELETION_CONFIRMATION}
+          onFocus={() => setInputFocused(true)}
+          placeholder="확인 문구 입력"
           placeholderTextColor={theme.semantic.color.textMuted}
+          returnKeyType="done"
+          selectionColor={theme.semantic.color.primary}
           style={[
             styles.confirmInput,
             {
-              borderColor: ready ? theme.semantic.color.dangerFill : theme.semantic.color.border,
+              backgroundColor: theme.component.input.background,
+              borderColor: inputFocused
+                ? theme.component.input.focusedBorder
+                : theme.component.input.border,
               color: theme.semantic.color.text
             }
           ]}
@@ -470,13 +598,13 @@ function AccountDeletionModal({
       <View style={styles.modalActions}>
         <Button
           label="취소"
-          variant="secondary"
+          variant="tertiary"
           style={styles.modalActionButton}
           disabled={submitting}
           onPress={onClose}
         />
         <Button
-          label="탈퇴"
+          label="회원 탈퇴"
           variant="danger"
           style={styles.modalActionButton}
           disabled={!ready}
@@ -488,41 +616,125 @@ function AccountDeletionModal({
   );
 }
 
-function MenuRow({
+function AccountActionSheetHeader({
   title,
-  tone,
-  onPress
+  body,
+  disabled,
+  onClose
 }: {
   title: string;
-  tone?: "danger";
+  body: string;
+  disabled: boolean;
+  onClose: () => void;
+}) {
+  const theme = useShoplyTheme();
+  return (
+    <View style={styles.sheetHeader}>
+      <View style={styles.sheetHeaderCopy}>
+        <ShoplyText variant="titleLg">{title}</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          {body}
+        </ShoplyText>
+      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="닫기"
+        disabled={disabled}
+        hitSlop={6}
+        onPress={onClose}
+        style={({ pressed }) => [
+          styles.sheetCloseButton,
+          {
+            backgroundColor: theme.semantic.color.surfaceMuted,
+            opacity: disabled ? 0.45 : pressed ? 0.62 : 1
+          }
+        ]}
+      >
+        <X size={19} color={theme.semantic.color.textMuted} />
+      </Pressable>
+    </View>
+  );
+}
+
+function SheetHandle() {
+  const theme = useShoplyTheme();
+  return (
+    <View style={styles.sheetHandleWrap}>
+      <View style={[styles.sheetHandle, { backgroundColor: theme.semantic.color.borderStrong }]} />
+    </View>
+  );
+}
+
+function MenuSection({
+  section,
+  onPressItem
+}: {
+  section: AccountMenuSection;
+  onPressItem: (item: AccountMenuItem) => void;
+}) {
+  return (
+    <View style={styles.menuSection}>
+      <View style={styles.sectionHeader}>
+        <ShoplyText variant="labelMd" color="textMuted">
+          {section.title}
+        </ShoplyText>
+      </View>
+      <View style={styles.menuList}>
+        {section.items.map((item, index) => (
+          <MenuRow
+            key={item.title}
+            item={item}
+            last={index === section.items.length - 1}
+            onPress={() => onPressItem(item)}
+          />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+function MenuRow({
+  item,
+  last,
+  onPress
+}: {
+  item: AccountMenuItem;
+  last: boolean;
   onPress: () => void;
 }) {
   const theme = useShoplyTheme();
+  const textColor =
+    item.tone === "danger" ? theme.semantic.color.dangerFill : theme.semantic.color.primary;
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={title}
-      onPress={onPress}
+      accessibilityLabel={item.title}
+      onPress={() => {
+        void Haptics.selectionAsync();
+        onPress();
+      }}
       style={({ pressed }) => [
         styles.menuRow,
         {
-          backgroundColor: pressed
-            ? theme.semantic.color.surfaceMuted
-            : theme.semantic.color.background,
-          borderBottomColor: theme.semantic.color.border
+          backgroundColor: pressed ? theme.semantic.color.surfaceMuted : "transparent",
+          borderBottomColor: last ? "transparent" : theme.semantic.color.border
         }
       ]}
     >
       <ShoplyText
         variant="labelLg"
         style={{
-          color: tone === "danger" ? theme.semantic.color.dangerFill : theme.semantic.color.text,
+          color: item.tone === "danger" ? textColor : theme.semantic.color.text,
           flex: 1
         }}
       >
-        {title}
+        {item.title}
       </ShoplyText>
+      <ChevronRight
+        size={18}
+        color={item.tone === "danger" ? textColor : theme.semantic.color.textMuted}
+      />
     </Pressable>
   );
 }
@@ -536,14 +748,21 @@ function deactivationCompleteMessage(deactivationEndsAt?: string | null) {
 const styles = StyleSheet.create({
   accountSummary: {
     alignItems: "center",
-    borderRadius: 8,
+    borderRadius: 16,
+    borderWidth: 1,
     flexDirection: "row",
     gap: 12,
-    padding: 14
+    overflow: "hidden",
+    paddingHorizontal: 14,
+    paddingVertical: 14
+  },
+  accountSummaryCopy: {
+    flex: 1,
+    gap: 2
   },
   content: {
     flexGrow: 1,
-    gap: 20,
+    gap: 24,
     padding: 18,
     paddingBottom: 122
   },
@@ -553,19 +772,25 @@ const styles = StyleSheet.create({
     minHeight: 280
   },
   header: {
-    paddingBottom: 4,
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 12,
+    paddingBottom: 6,
     paddingTop: 8
   },
   menuList: {
-    gap: 0
+    overflow: "hidden"
   },
   menuRow: {
     alignItems: "center",
     borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
-    justifyContent: "center",
-    minHeight: 58,
-    paddingVertical: 8
+    minHeight: 54,
+    paddingHorizontal: 4,
+    paddingVertical: 12
+  },
+  menuSection: {
+    gap: 6
   },
   profileAvatar: {
     alignItems: "center",
@@ -576,25 +801,26 @@ const styles = StyleSheet.create({
     width: 54
   },
   confirmBlock: {
-    gap: 10
+    gap: 8
   },
   confirmInput: {
-    borderRadius: 8,
+    borderRadius: 12,
     borderWidth: 1,
     fontSize: 16,
-    minHeight: 48,
+    fontWeight: "500",
+    minHeight: 54,
     paddingHorizontal: 14,
     paddingVertical: 10
   },
   durationOption: {
     alignItems: "center",
-    borderRadius: 8,
+    borderRadius: 14,
     borderWidth: 1,
     flexDirection: "row",
     gap: 12,
-    minHeight: 62,
-    paddingHorizontal: 12,
-    paddingVertical: 10
+    minHeight: 68,
+    paddingHorizontal: 14,
+    paddingVertical: 11
   },
   empty: {
     alignItems: "center",
@@ -607,16 +833,19 @@ const styles = StyleSheet.create({
   },
   modalActions: {
     flexDirection: "row",
-    gap: 10
-  },
-  modalHeader: {
-    gap: 8
+    gap: 10,
+    paddingTop: 2
   },
   modalPanel: {
-    borderRadius: 16,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
     gap: 18,
-    margin: 18,
-    padding: 18
+    maxHeight: "94%",
+    paddingHorizontal: 20,
+    paddingTop: 0
+  },
+  noticeCopy: {
+    flex: 1
   },
   optionCopy: {
     flex: 1,
@@ -625,10 +854,61 @@ const styles = StyleSheet.create({
   optionList: {
     gap: 8
   },
+  fieldLabel: {
+    paddingHorizontal: 4
+  },
   radioDot: {
-    borderRadius: 8,
+    alignItems: "center",
+    borderRadius: 10,
     borderWidth: 2,
-    height: 16,
-    width: 16
+    height: 20,
+    justifyContent: "center",
+    width: 20
+  },
+  radioDotInner: {
+    borderRadius: 5,
+    height: 10,
+    width: 10
+  },
+  sectionHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 8,
+    minHeight: 24,
+    paddingHorizontal: 4
+  },
+  sheetCloseButton: {
+    alignItems: "center",
+    borderRadius: 999,
+    height: 44,
+    justifyContent: "center",
+    width: 44
+  },
+  sheetHandle: {
+    borderRadius: 2,
+    height: 4,
+    width: 38
+  },
+  sheetHandleWrap: {
+    alignItems: "center",
+    height: 22,
+    justifyContent: "center"
+  },
+  sheetHeader: {
+    alignItems: "flex-start",
+    flexDirection: "row",
+    gap: 12
+  },
+  sheetHeaderCopy: {
+    flex: 1,
+    gap: 3,
+    paddingTop: 2
+  },
+  sheetNotice: {
+    alignItems: "center",
+    borderRadius: 14,
+    flexDirection: "row",
+    gap: 11,
+    padding: 12
   }
 });

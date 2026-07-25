@@ -1,5 +1,4 @@
 export {
-  captureActionEvents,
   captureActionEventsQuietly,
   type ShoplyActionEvent,
   type ShoplyActionType

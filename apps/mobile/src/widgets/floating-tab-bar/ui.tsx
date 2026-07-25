@@ -1,7 +1,7 @@
 import { BlurView } from "expo-blur";
 import * as Haptics from "expo-haptics";
 import { Home, Plus, Search, User } from "lucide-react-native";
-import { ReactNode } from "react";
+import { ReactNode, useEffect } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import Animated, {
   useAnimatedStyle,
@@ -11,7 +11,8 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
-import { ShoplySMonogram } from "@/shared/ui/brand";
+import { useScrollResponsiveChrome } from "@/shared/ui/scroll-responsive-chrome";
+import { ShoplyMonolithSMark } from "@/shared/ui/brand";
 
 const icons = {
   home: Home,
@@ -36,10 +37,24 @@ function isVisibleTabName(name: string): name is VisibleTabName {
 export function FloatingTabBar({ state, descriptors, navigation }: any) {
   const insets = useSafeAreaInsets();
   const theme = useShoplyTheme();
+  const localExpansion = useSharedValue(0);
+  const scrollMotion = useScrollResponsiveChrome();
+  const expansion = scrollMotion?.expansion ?? localExpansion;
   const focusedRoute = state.routes[state.index];
   const focusedOptions = descriptors[focusedRoute.key]?.options;
 
   const focusedRouteName = String(focusedRoute.name);
+  const animatedBarStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateY: -2 * expansion.value },
+      { scaleX: 1 + 0.028 * expansion.value },
+      { scaleY: 1 + 0.048 * expansion.value }
+    ]
+  }));
+
+  useEffect(() => {
+    scrollMotion?.resetScrollMotion();
+  }, [focusedRouteName, scrollMotion]);
 
   if (focusedOptions?.tabBarStyle?.display === "none" || !isVisibleTabName(focusedRouteName)) {
     return null;
@@ -55,72 +70,77 @@ export function FloatingTabBar({ state, descriptors, navigation }: any) {
         }
       ]}
     >
-      <BlurView
-        intensity={theme.semantic.mode === "dark" ? 42 : 58}
-        tint={theme.semantic.mode === "dark" ? "dark" : "light"}
-        style={[
-          styles.bar,
-          {
-            borderColor: theme.component.tabBar.border,
-            backgroundColor: theme.component.tabBar.background
-          },
-          theme.semantic.shadow.subtle
-        ]}
-      >
-        {state.routes.map((route: any, index: number) => {
-          const options = descriptors[route.key]?.options;
-          const routeName = String(route.name);
-          if (options?.href === null || !isVisibleTabName(routeName)) return null;
-
-          const focused = state.index === index;
-          const key = routeName;
-          const Icon = key === "shoply" ? null : icons[key];
-          const label = key === "shoply" ? "쇼플리" : labels[key];
-
-          const onPress = () => {
-            const event = navigation.emit({
-              type: "tabPress",
-              target: route.key,
-              canPreventDefault: true
-            });
-
-            void Haptics.selectionAsync();
-
-            if (!focused && !event.defaultPrevented) {
-              navigation.navigate(route.name, route.params);
+      <Animated.View style={[styles.barFrame, theme.semantic.shadow.subtle, animatedBarStyle]}>
+        <BlurView
+          intensity={theme.semantic.mode === "dark" ? 42 : 58}
+          tint={theme.semantic.mode === "dark" ? "dark" : "light"}
+          style={[
+            styles.bar,
+            {
+              borderColor: theme.component.tabBar.border,
+              backgroundColor: theme.component.tabBar.background
             }
-          };
+          ]}
+        >
+          {state.routes.map((route: any, index: number) => {
+            const options = descriptors[route.key]?.options;
+            const routeName = String(route.name);
+            if (options?.href === null || !isVisibleTabName(routeName)) return null;
 
-          return (
-            <TabItem
-              key={route.key}
-              label={label}
-              focused={focused}
-              emphasized={key === "create"}
-              accessibilityLabel={key === "shoply" ? "쇼플리 매거진 탭" : undefined}
-              icon={key === "shoply" ? (
-                <ShoplySMonogram
-                  size={20}
-                  color={focused ? theme.component.tabBar.active : theme.component.tabBar.inactive}
-                  variant="outlined"
-                />
-              ) : Icon ? (
-                <Icon
-                  size={20}
-                  color={
-                    focused && key === "create"
-                      ? theme.semantic.color.textInverse
-                      : focused
-                        ? theme.component.tabBar.active
-                        : theme.component.tabBar.inactive
-                  }
-                />
-              ) : null}
-              onPress={onPress}
-            />
-          );
-        })}
-      </BlurView>
+            const focused = state.index === index;
+            const key = routeName;
+            const Icon = key === "shoply" ? null : icons[key];
+            const label = key === "shoply" ? "쇼플리" : labels[key];
+
+            const onPress = () => {
+              const event = navigation.emit({
+                type: "tabPress",
+                target: route.key,
+                canPreventDefault: true
+              });
+
+              void Haptics.selectionAsync();
+
+              if (!focused && !event.defaultPrevented) {
+                navigation.navigate(route.name, route.params);
+              }
+            };
+
+            return (
+              <TabItem
+                key={route.key}
+                label={label}
+                focused={focused}
+                emphasized={key === "create"}
+                showFocusedLabel={key !== "shoply"}
+                accessibilityLabel={key === "shoply" ? "쇼플리 매거진 탭" : undefined}
+                icon={
+                  key === "shoply" ? (
+                    <ShoplyMonolithSMark
+                      size={20}
+                      color={
+                        focused ? theme.component.tabBar.active : theme.component.tabBar.inactive
+                      }
+                    />
+                  ) : Icon ? (
+                    <Icon
+                      size={20}
+                      color={
+                        focused && key === "create"
+                          ? theme.semantic.color.textInverse
+                          : focused
+                            ? theme.component.tabBar.active
+                            : theme.component.tabBar.inactive
+                      }
+                    />
+                  ) : null
+                }
+                onPress={onPress}
+              />
+            );
+          })}
+        </BlurView>
+      </Animated.View>
     </View>
   );
 }
@@ -131,6 +151,7 @@ function TabItem({
   icon,
   focused,
   emphasized,
+  showFocusedLabel,
   onPress
 }: {
   label: string;
@@ -138,6 +159,7 @@ function TabItem({
   icon: ReactNode;
   focused: boolean;
   emphasized: boolean;
+  showFocusedLabel: boolean;
   onPress: () => void;
 }) {
   const theme = useShoplyTheme();
@@ -163,19 +185,23 @@ function TabItem({
         emphasized ? styles.emphasizedItem : null,
         focused
           ? {
-              backgroundColor: emphasized ? theme.semantic.color.primary : theme.semantic.color.primarySoft
+              backgroundColor: emphasized
+                ? theme.semantic.color.primary
+                : theme.semantic.color.primarySoft
             }
           : null
       ]}
     >
       <Animated.View style={[styles.itemInner, animatedStyle]}>
         {icon}
-        {focused ? (
+        {focused && showFocusedLabel ? (
           <ShoplyText
             variant="caption"
             style={[
               styles.itemLabel,
-              { color: emphasized ? theme.semantic.color.textInverse : theme.component.tabBar.active }
+              {
+                color: emphasized ? theme.semantic.color.textInverse : theme.component.tabBar.active
+              }
             ]}
             numberOfLines={1}
           >
@@ -205,6 +231,9 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     paddingHorizontal: 7,
     paddingVertical: 8
+  },
+  barFrame: {
+    borderRadius: 24
   },
   item: {
     alignItems: "center",

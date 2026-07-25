@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
-import { ArrowLeft, Check } from "lucide-react-native";
+import { useEffect, useMemo, useState } from "react";
 import { Alert, Linking, Pressable, StyleSheet, View } from "react-native";
 import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -9,25 +9,24 @@ import { useSession } from "@/app/providers/session-provider";
 import {
   getCurrentConsent,
   isPolicyRequired,
+  policyKeys,
   policyScopeLabel,
   recordPolicyConsent,
   usePolicyConsentState
 } from "@/entities/policy";
 import { queryClient } from "@/shared/api/query-client";
-import { goBackOrReplace } from "@/shared/lib/navigation";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
+import { TextBackButton } from "@/shared/ui/text-back-button";
+import { PolicyConsentSheet } from "@/widgets/policy-consent-sheet";
 import type { PolicyVersion } from "@/shared/api/generated/shoply";
 
 export function PolicyConsentsPage() {
   const theme = useShoplyTheme();
-  const { user, refreshSessionState } = useSession();
+  const { user, hasRequiredConsents, onboardingCompleted, refreshSessionState } = useSession();
   const { data, isFetching, isError, refetch } = usePolicyConsentState(Boolean(user));
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
-  const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler((event) => {
-    scrollY.value = event.contentOffset.y;
-  });
+  const [onboardingConsentFlow] = useState(() => !hasRequiredConsents);
 
   const policies = useMemo(
     () =>
@@ -51,13 +50,15 @@ export function PolicyConsentsPage() {
   }, [data?.consents, policies]);
 
   const requiredPolicies = policies.filter(isPolicyRequired);
-  const consentMode = Boolean(data && data.missingRequiredPolicies.length > 0);
+  const consentMode =
+    onboardingConsentFlow || Boolean(data && data.missingRequiredPolicies.length > 0);
   const visiblePolicies = consentMode ? requiredPolicies : policies;
-  const requiredAccepted = requiredPolicies.every((policy) => selected[policy.id]);
-  const allVisibleAccepted = visiblePolicies.every((policy) => selected[policy.id]);
+  const requiredAccepted =
+    requiredPolicies.length > 0 && requiredPolicies.every((policy) => selected[policy.id]);
 
   const togglePolicy = (policyId: string) => {
     if (!consentMode) return;
+    void Haptics.selectionAsync();
     setSelected((current) => ({
       ...current,
       [policyId]: !current[policyId]
@@ -72,10 +73,18 @@ export function PolicyConsentsPage() {
 
     setSubmitting(true);
     try {
-      await Promise.all(requiredPolicies.map((policy) => recordPolicyConsent(policy, true)));
-      await queryClient.invalidateQueries({ queryKey: ["policy", "consent-state"] });
+      const consents = data?.consents ?? [];
+      const pendingPolicies = requiredPolicies.filter((policy) => {
+        const consent = getCurrentConsent(policy, consents);
+        return !consent?.consented || Boolean(consent.withdrawnAt);
+      });
+      await Promise.all(pendingPolicies.map((policy) => recordPolicyConsent(policy, true)));
+      await queryClient.invalidateQueries({ queryKey: policyKeys.consentState });
       await refreshSessionState();
-      router.replace("/");
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+        () => undefined
+      );
+      router.replace(onboardingCompleted ? "/(tabs)/home" : "/onboarding");
     } catch (error) {
       Alert.alert(
         "동의 저장 실패",
@@ -90,7 +99,7 @@ export function PolicyConsentsPage() {
     return (
       <SafeAreaView
         style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-        edges={["top"]}
+        edges={["top", "bottom"]}
       >
         <View style={styles.centerPanel}>
           <ShoplyText variant="titleLg" align="center">
@@ -102,47 +111,122 @@ export function PolicyConsentsPage() {
     );
   }
 
+  if (consentMode) {
+    return (
+      <>
+        {onboardingCompleted ? (
+          <AccountPolicyPage
+            policies={visiblePolicies}
+            isFetching={isFetching}
+            isError={isError}
+            onRetry={() => {
+              void refetch();
+            }}
+          />
+        ) : (
+          <OnboardingConsentBackdrop />
+        )}
+        <PolicyConsentSheet
+          visible
+          policies={visiblePolicies}
+          selected={selected}
+          isFetching={isFetching}
+          isError={isError}
+          submitting={submitting}
+          requiredAccepted={requiredAccepted}
+          onRetry={() => {
+            void refetch();
+          }}
+          onToggle={togglePolicy}
+          onSubmit={() => {
+            void submit();
+          }}
+        />
+      </>
+    );
+  }
+
+  return (
+    <AccountPolicyPage
+      policies={visiblePolicies}
+      isFetching={isFetching}
+      isError={isError}
+      onRetry={() => {
+        void refetch();
+      }}
+    />
+  );
+}
+
+function OnboardingConsentBackdrop() {
+  const theme = useShoplyTheme();
+
   return (
     <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
+      style={[styles.onboardingBackdrop, { backgroundColor: theme.semantic.color.background }]}
+      edges={["top", "bottom"]}
     >
+      <View style={styles.onboardingBrand}>
+        <ShoplyText variant="caption" color="primary" style={styles.onboardingEyebrow}>
+          WELCOME 00
+        </ShoplyText>
+      </View>
+      <View style={styles.onboardingBackdropCopy}>
+        <ShoplyText variant="displaySm">Shoply에 오신 걸 환영해요</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          필수 약관을 확인한 다음 닉네임과 프로필을 설정할 수 있어요.
+        </ShoplyText>
+      </View>
+    </SafeAreaView>
+  );
+}
+
+function AccountPolicyPage({
+  policies,
+  isFetching,
+  isError,
+  onRetry
+}: {
+  policies: PolicyVersion[];
+  isFetching: boolean;
+  isError: boolean;
+  onRetry: () => void;
+}) {
+  const theme = useShoplyTheme();
+  const scrollY = useSharedValue(0);
+  const onScroll = useAnimatedScrollHandler((event) => {
+    scrollY.value = event.contentOffset.y;
+  });
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.accountStickyHeader}>
+        <View style={styles.accountHeader}>
+          <TextBackButton />
+          <ShoplyText variant="titleLg">약관 및 개인정보 동의</ShoplyText>
+        </View>
+      </AdaptiveStickyHeader>
       <Animated.ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={styles.accountPageContent}
         onScroll={onScroll}
         scrollEventThrottle={16}
         showsVerticalScrollIndicator={false}
-        stickyHeaderIndices={[0]}
       >
-        <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
-          <View style={styles.header}>
-            <View style={styles.topBar}>
-              {!consentMode ? <TextBackButton /> : null}
-              <View style={{ flex: 1 }}>
-                <ShoplyText variant="titleLg">약관 동의</ShoplyText>
-                <ShoplyText variant="bodyMd" color="textMuted">
-                  {consentMode
-                    ? "필수 항목을 모두 체크하면 다음으로 갈 수 있어요."
-                    : "약관 내용을 확인할 수 있어요."}
-                </ShoplyText>
-              </View>
-            </View>
-          </View>
-        </AdaptiveStickyHeader>
+        <View style={styles.accountHeaderCopy}>
+          <ShoplyText variant="caption" color="primary" style={styles.accountEyebrow}>
+            POLICY 05
+          </ShoplyText>
+          <ShoplyText variant="titleMd">현재 적용 중인 약관</ShoplyText>
+          <ShoplyText variant="bodyMd" color="textMuted">
+            동의한 약관의 시행일과 상세 내용을 언제든 확인할 수 있어요.
+          </ShoplyText>
+        </View>
 
-        <View style={styles.policyList}>
-          {isFetching && !visiblePolicies.length ? (
+        <View style={styles.accountPolicyList}>
+          {isFetching && !policies.length ? (
             <PolicyListSkeleton />
           ) : (
-            visiblePolicies.map((policy) => (
-              <PolicyRow
-                key={policy.id}
-                policy={policy}
-                selected={Boolean(selected[policy.id])}
-                consentMode={consentMode}
-                onToggle={() => togglePolicy(policy.id)}
-              />
-            ))
+            policies.map((policy) => <AccountPolicyRow key={policy.id} policy={policy} />)
           )}
         </View>
 
@@ -150,46 +234,24 @@ export function PolicyConsentsPage() {
           <StatePanel
             title={isError ? "약관을 불러오지 못했어요" : "약관 목록이 비어 있어요"}
             actionLabel={isError ? "다시 시도" : undefined}
-            onAction={() => {
-              void refetch();
-            }}
+            onAction={onRetry}
           />
         ) : null}
       </Animated.ScrollView>
-
-      {consentMode ? (
-        <View
-          style={[
-            styles.footer,
-            {
-              backgroundColor: theme.semantic.color.background,
-              borderTopColor: theme.semantic.color.border
-            }
-          ]}
-        >
-          <Button
-            label="다음"
-            size="lg"
-            loading={submitting}
-            disabled={!requiredAccepted || !allVisibleAccepted || submitting || isFetching}
-            onPress={submit}
-          />
-        </View>
-      ) : null}
-    </SafeAreaView>
+    </View>
   );
 }
 
 function PolicyListSkeleton() {
   return (
     <View accessibilityLabel="약관 불러오는 중">
-      {[0, 1, 2, 3].map((item) => (
+      {[0, 1, 2].map((item) => (
         <View key={item} style={styles.policySkeletonRow}>
           <View style={styles.policySkeletonCopy}>
             <Skeleton width={item % 2 ? "52%" : "66%"} height={16} radius={6} />
             <Skeleton width="34%" height={12} radius={5} />
           </View>
-          <Skeleton width={22} height={22} radius={11} />
+          <Skeleton width={44} height={12} radius={5} />
         </View>
       ))}
     </View>
@@ -206,7 +268,7 @@ function StatePanel({
   onAction?: () => void;
 }) {
   return (
-    <View style={styles.centerPanel}>
+    <View style={styles.statePanel}>
       <ShoplyText variant="bodyMd" color="textMuted" align="center">
         {title}
       </ShoplyText>
@@ -217,98 +279,57 @@ function StatePanel({
   );
 }
 
-function TextBackButton() {
-  const theme = useShoplyTheme();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="뒤로 가기"
-      hitSlop={10}
-      onPress={() => goBackOrReplace()}
-      style={({ pressed }) => [styles.iconBackButton, { opacity: pressed ? 0.68 : 1 }]}
-    >
-      <ArrowLeft size={22} color={theme.semantic.color.text} />
-    </Pressable>
-  );
-}
-
-function PolicyRow({
-  policy,
-  selected,
-  consentMode,
-  onToggle
-}: {
-  policy: PolicyVersion;
-  selected: boolean;
-  consentMode: boolean;
-  onToggle: () => void;
-}) {
+function AccountPolicyRow({ policy }: { policy: PolicyVersion }) {
   const theme = useShoplyTheme();
   const required = isPolicyRequired(policy);
   const title = policy.title || policyScopeLabel[policy.policyType];
 
   return (
-    <Pressable
-      accessibilityRole={consentMode ? "checkbox" : "button"}
-      accessibilityState={consentMode ? { checked: selected } : undefined}
-      onPress={consentMode ? onToggle : undefined}
-      style={({ pressed }) => [
-        styles.policyRow,
-        {
-          backgroundColor: pressed
-            ? theme.semantic.color.surfaceMuted
-            : theme.semantic.color.background,
-          borderBottomColor: theme.semantic.color.border
-        }
-      ]}
-    >
-      {consentMode ? (
-        <View
-          style={[
-            styles.checkbox,
-            {
-              backgroundColor: selected ? theme.semantic.color.primary : "transparent",
-              borderColor: selected
-                ? theme.semantic.color.primary
-                : theme.semantic.color.borderStrong
-            }
-          ]}
-        >
-          {selected ? <Check size={15} color="white" strokeWidth={3} /> : null}
-        </View>
-      ) : null}
-      <View style={styles.policyBody}>
-        <View style={styles.policyTitleRow}>
-          <ShoplyText variant="labelLg" numberOfLines={2} style={{ flex: 1 }}>
+    <View style={[styles.accountPolicyRow, { borderBottomColor: theme.semantic.color.border }]}>
+      <View style={styles.accountPolicyBody}>
+        <View style={styles.accountPolicyTitleRow}>
+          <ShoplyText variant="labelLg" numberOfLines={2} style={styles.accountPolicyTitle}>
             {title}
           </ShoplyText>
-          <ShoplyText variant="caption" color={required ? "primary" : "textMuted"}>
-            {required ? "필수" : "선택"}
-          </ShoplyText>
+          <View
+            style={[
+              styles.policyTypeBadge,
+              {
+                backgroundColor: required
+                  ? theme.semantic.color.primarySoft
+                  : theme.semantic.color.surfaceMuted
+              }
+            ]}
+          >
+            <ShoplyText variant="caption" color={required ? "primary" : "textMuted"}>
+              {required ? "필수" : "선택"}
+            </ShoplyText>
+          </View>
         </View>
         <ShoplyText variant="caption" color="textMuted">
-          {formatDate(policy.effectiveAt)}
+          {formatDate(policy.effectiveAt)} 시행
         </ShoplyText>
         <Pressable
           accessibilityRole="link"
           accessibilityLabel={`${title} 상세보기`}
-          onPress={(event) => {
-            event.stopPropagation();
-            if (/^https?:\/\//i.test(policy.bodyUrl)) {
-              void Linking.openURL(policy.bodyUrl);
-              return;
-            }
-            Alert.alert("상세보기 준비 중", "약관 상세 링크가 연결되면 여기에서 열 수 있어요.");
-          }}
-          style={styles.linkLine}
+          onPress={() => openPolicyDetails(policy)}
+          style={({ pressed }) => [styles.accountDetailLink, { opacity: pressed ? 0.58 : 1 }]}
         >
           <ShoplyText variant="caption" color="primary">
             상세보기
           </ShoplyText>
         </Pressable>
       </View>
-    </Pressable>
+    </View>
   );
+}
+
+function openPolicyDetails(policy: PolicyVersion) {
+  if (/^https?:\/\//i.test(policy.bodyUrl)) {
+    void Linking.openURL(policy.bodyUrl);
+    return;
+  }
+  Alert.alert("상세보기 준비 중", "약관 상세 링크가 연결되면 여기에서 열 수 있어요.");
 }
 
 function formatDate(value?: string | null) {
@@ -323,6 +344,54 @@ function formatDate(value?: string | null) {
 }
 
 const styles = StyleSheet.create({
+  accountDetailLink: {
+    alignSelf: "flex-start",
+    justifyContent: "center",
+    minHeight: 28
+  },
+  accountHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 6,
+    minHeight: 52
+  },
+  accountHeaderCopy: {
+    gap: 5,
+    paddingBottom: 2
+  },
+  accountEyebrow: {
+    letterSpacing: 1
+  },
+  accountPageContent: {
+    gap: 18,
+    padding: 18,
+    paddingBottom: 40
+  },
+  accountPolicyBody: {
+    flex: 1,
+    gap: 6
+  },
+  accountPolicyList: {
+    gap: 0
+  },
+  accountPolicyRow: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    minHeight: 92,
+    paddingVertical: 16
+  },
+  accountPolicyTitle: {
+    flex: 1
+  },
+  accountPolicyTitleRow: {
+    alignItems: "flex-start",
+    flexDirection: "row",
+    gap: 10
+  },
+  accountStickyHeader: {
+    paddingHorizontal: 8,
+    paddingVertical: 4
+  },
   centerPanel: {
     alignItems: "center",
     flex: 1,
@@ -330,79 +399,45 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: 24
   },
-  content: {
-    gap: 18,
-    padding: 18,
-    paddingBottom: 118
+  onboardingBackdrop: {
+    flex: 1,
+    paddingHorizontal: 20,
+    paddingTop: 28
   },
-  header: {
-    gap: 6,
-    paddingTop: 8
-  },
-  topBar: {
+  onboardingBrand: {
     alignItems: "center",
     flexDirection: "row",
-    gap: 10
+    gap: 10,
+    marginBottom: 20
   },
-  stickyHeader: {
-    marginHorizontal: -18,
-    paddingHorizontal: 18,
+  onboardingBackdropCopy: {
+    gap: 8,
+    maxWidth: 360
+  },
+  onboardingEyebrow: {
+    letterSpacing: 1.1
+  },
+  policyTypeBadge: {
+    borderRadius: 8,
+    paddingHorizontal: 8,
     paddingVertical: 4
-  },
-  iconBackButton: {
-    alignItems: "center",
-    height: 44,
-    justifyContent: "center",
-    width: 44
-  },
-  policyList: {
-    gap: 0
-  },
-  policyRow: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    gap: 12,
-    paddingVertical: 16
   },
   policySkeletonCopy: {
     flex: 1,
-    gap: 8
+    gap: 7
   },
   policySkeletonRow: {
-    alignItems: "flex-start",
+    alignItems: "center",
     flexDirection: "row",
+    gap: 10,
+    minHeight: 68,
+    paddingVertical: 8
+  },
+  statePanel: {
+    alignItems: "center",
     gap: 12,
-    minHeight: 82,
-    paddingVertical: 16
-  },
-  checkbox: {
-    borderRadius: 5,
-    borderWidth: 1.5,
-    height: 22,
-    marginTop: 1,
-    width: 22
-  },
-  policyBody: {
-    flex: 1,
-    gap: 6
-  },
-  policyTitleRow: {
-    alignItems: "flex-start",
-    flexDirection: "row",
-    gap: 10
-  },
-  linkLine: {
-    alignSelf: "flex-start",
-    minHeight: 28,
-    justifyContent: "center"
-  },
-  footer: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    bottom: 0,
-    left: 0,
-    padding: 16,
-    paddingBottom: 28,
-    position: "absolute",
-    right: 0
+    justifyContent: "center",
+    minHeight: 140,
+    paddingHorizontal: 20
   }
 });

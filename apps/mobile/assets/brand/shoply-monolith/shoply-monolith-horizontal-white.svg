@@ -1,0 +1,41 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="1440"
+  height="320"
+  viewBox="0 0 1440 320"
+  role="img"
+  aria-labelledby="shoply-monolith-horizontal-white-title shoply-monolith-horizontal-white-description"
+  shape-rendering="geometricPrecision"
+>
+  <title id="shoply-monolith-horizontal-white-title">
+    Shoply monolith horizontal white wordmark
+  </title>
+  <desc id="shoply-monolith-horizontal-white-description">
+    The Shoply name in compact white block lettering for dark or media surfaces.
+    The L is primary purple with a thin dark outline.
+  </desc>
+
+  <path fill="#FFFFFF" d="M36 40H234V106H114V130H234V280H36V214H156V190H36Z" />
+  <path fill="#FFFFFF" d="M258 40H334V130H380V40H456V280H380V190H334V280H258Z" />
+  <path
+    fill="#FFFFFF"
+    fill-rule="evenodd"
+    d="M480 40H690V280H480ZM558 106V214H612V106Z"
+  />
+  <path
+    fill="#FFFFFF"
+    fill-rule="evenodd"
+    d="M714 40H924V190H790V280H714ZM790 106V142H848V106Z"
+  />
+  <path
+    fill="#6266F1"
+    stroke="#111722"
+    stroke-width="6"
+    stroke-linejoin="round"
+    d="M948 40H1024V214H1158V280H948Z"
+  />
+  <path
+    fill="#FFFFFF"
+    d="M1182 40H1268L1293 112L1318 40H1404V114L1332 192V280H1254V192L1182 114Z"
+  />
+</svg>

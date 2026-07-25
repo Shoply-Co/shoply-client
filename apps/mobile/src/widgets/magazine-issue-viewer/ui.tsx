@@ -1,16 +1,8 @@
 import { Image } from "expo-image";
 import { Edit3, Plus, RefreshCw } from "lucide-react-native";
 import { ReactNode, useMemo } from "react";
-import { Dimensions, Pressable, StyleSheet, View } from "react-native";
-import Animated, {
-  Extrapolation,
-  interpolate,
-  SharedValue,
-  useAnimatedScrollHandler,
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue
-} from "react-native-reanimated";
+import { Pressable, StyleSheet, View } from "react-native";
+import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Button, ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import type {
@@ -22,12 +14,10 @@ import type {
   MagazineSection
 } from "@/entities/magazine";
 import { DisclosureBadge } from "@/entities/review";
-import type { DisclosureState } from "@/entities/review/model/types";
-import { ShoplySMonogram, ShoplyWordmark } from "@/shared/ui/brand";
+import type { DisclosureState } from "@/entities/review";
+import { displayNickname } from "@/shared/lib/identity";
+import { ShoplyWordmark } from "@/shared/ui/brand";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
-
-const SCREEN_WIDTH = Dimensions.get("window").width;
-const WORDMARK_DISTANCE = SCREEN_WIDTH * 0.25;
 
 interface MagazineIssueViewerProps {
   issue: MagazineIssue;
@@ -39,6 +29,7 @@ interface MagazineIssueViewerProps {
   onOpenReview?: (reviewId: string) => void;
   onMoveItem?: (sectionId: string, itemId: string, direction: -1 | 1) => void;
   onRemoveItem?: (itemId: string) => void;
+  onEditSection?: (section: MagazineSection) => void;
   header?: ReactNode;
   footer?: ReactNode;
 }
@@ -53,6 +44,7 @@ export function MagazineIssueViewer({
   onOpenReview,
   onMoveItem,
   onRemoveItem,
+  onEditSection,
   header,
   footer
 }: MagazineIssueViewerProps) {
@@ -71,73 +63,96 @@ export function MagazineIssueViewer({
   }, [issue.deals]);
 
   return (
-    <Animated.ScrollView
-      accessibilityLabel={`${issue.issueLabel} 매거진`}
-      contentContainerStyle={[
-        styles.scrollContent,
-        {
-          backgroundColor: theme.semantic.color.background,
-          paddingBottom: Math.max(insets.bottom + 8, editing ? 12 : 28)
-        }
-      ]}
-      onScroll={scrollHandler}
-      scrollEventThrottle={16}
-      showsVerticalScrollIndicator={false}
-      stickyHeaderIndices={header ? [0] : undefined}
-    >
+    <View style={[styles.viewer, { backgroundColor: theme.semantic.color.background }]}>
       {header ? (
-        <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
+        <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
           {header}
         </AdaptiveStickyHeader>
       ) : null}
-      <MagazineCover issue={issue} imageUrl={coverImage} />
-      <View style={styles.disclosureRow}>
-        <ShoplyText variant="caption" color="textMuted">
-          {issue.issueType === "custom"
-            ? "선택한 리뷰의 에디토리얼 문장에만 AI를 활용합니다."
-            : issue.revision.aiDisclosure}
-        </ShoplyText>
-        <ShoplyText variant="caption" color="textMuted">
-          {issue.status === "published" ? "PUBLISHED" : "PRIVATE DRAFT"}
-        </ShoplyText>
-      </View>
-
-      {issue.revision.editorLetter ? (
-        <View style={[styles.editorLetter, { borderColor: theme.semantic.color.borderStrong }]}>
-          <ShoplyText variant="caption" color="primary" style={styles.uppercase}>
-            EDITOR&apos;S LETTER
+      <Animated.ScrollView
+        accessibilityLabel={`${issue.issueLabel} 매거진`}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            backgroundColor: theme.semantic.color.background,
+            paddingBottom: Math.max(insets.bottom + 8, editing ? 12 : 28)
+          }
+        ]}
+        onScroll={scrollHandler}
+        scrollEventThrottle={16}
+        showsVerticalScrollIndicator={false}
+        style={styles.scroll}
+      >
+        <MagazineCover issue={issue} imageUrl={coverImage} />
+        <View style={styles.disclosureRow}>
+          <ShoplyText
+            variant="caption"
+            color="textMuted"
+            numberOfLines={2}
+            style={styles.disclosureCopy}
+          >
+            {issue.issueType === "custom"
+              ? "선택한 리뷰의 에디토리얼 문장에만 AI를 활용합니다."
+              : issue.revision.aiDisclosure}
           </ShoplyText>
-          <ShoplyText variant="bodyLg" style={styles.serifBody}>
-            {issue.revision.editorLetter}
+          <ShoplyText
+            variant="caption"
+            color="textMuted"
+            numberOfLines={1}
+            style={styles.disclosureStatus}
+          >
+            {issue.status === "published" ? "PUBLISHED" : "PRIVATE DRAFT"}
           </ShoplyText>
         </View>
-      ) : null}
 
-      {issue.sections.map((section, index) => {
-        const layout = section.layoutOverride ?? issue.baseLayout;
-        return (
-          <View key={section.id}>
-            <WordmarkBoundary index={index} issueLabel={issue.issueLabel} scrollY={scrollY} />
-            <MagazineSectionView
-              section={section}
-              sectionIndex={index}
-              issueLabel={issue.issueLabel}
-              layout={layout}
-              dealsByItem={dealsByItem}
-              canEdit={editing && issue.isOwner && issue.issueType === "custom"}
-              onEditBlock={onEditBlock}
-              onRegenerateBlock={onRegenerateBlock}
-              regeneratingBlockId={regeneratingBlockId}
-              onSelectReview={onSelectReview}
-              onOpenReview={onOpenReview}
-              onMoveItem={onMoveItem}
-              onRemoveItem={onRemoveItem}
-            />
+        {issue.revision.editorLetter ? (
+          <View style={[styles.editorLetter, { borderColor: theme.semantic.color.borderStrong }]}>
+            <ShoplyText variant="caption" color="primary" style={styles.uppercase}>
+              EDITOR&apos;S LETTER
+            </ShoplyText>
+            <ShoplyText variant="bodyLg" style={styles.serifBody}>
+              {issue.revision.editorLetter}
+            </ShoplyText>
           </View>
-        );
-      })}
-      {footer}
-    </Animated.ScrollView>
+        ) : null}
+
+        {issue.sections.map((section, index) => {
+          const layout = section.layoutOverride ?? issue.baseLayout;
+          return (
+            <View key={section.id}>
+              {index > 0 ? (
+                <View
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                  style={[
+                    styles.sectionDivider,
+                    { backgroundColor: theme.semantic.color.borderStrong }
+                  ]}
+                />
+              ) : null}
+              <MagazineSectionView
+                section={section}
+                sectionIndex={index}
+                sectionCount={issue.sections.length}
+                layout={layout}
+                cadence={issue.cadence}
+                dealsByItem={dealsByItem}
+                canEdit={editing && issue.isOwner && issue.issueType === "custom"}
+                onEditBlock={onEditBlock}
+                onEditSection={onEditSection}
+                onRegenerateBlock={onRegenerateBlock}
+                regeneratingBlockId={regeneratingBlockId}
+                onSelectReview={onSelectReview}
+                onOpenReview={onOpenReview}
+                onMoveItem={onMoveItem}
+                onRemoveItem={onRemoveItem}
+              />
+            </View>
+          );
+        })}
+        {footer}
+      </Animated.ScrollView>
+    </View>
   );
 }
 
@@ -152,9 +167,7 @@ function MagazineCover({ issue, imageUrl }: { issue: MagazineIssue; imageUrl: st
         styles.cover,
         blankEdition ? styles.blankEditionCover : null,
         {
-          backgroundColor: blankEdition
-            ? theme.semantic.color.primarySoft
-            : theme.semantic.color.surfaceMuted
+          backgroundColor: theme.semantic.color.surfaceMuted
         }
       ]}
     >
@@ -167,14 +180,6 @@ function MagazineCover({ issue, imageUrl }: { issue: MagazineIssue; imageUrl: st
           transition={180}
         />
       ) : null}
-      {blankEdition ? <BlankCoverGrid color={theme.semantic.color.primary} /> : null}
-      <View style={[styles.coverMonogram, blankEdition ? styles.blankCoverMonogram : null]}>
-        <ShoplySMonogram
-          size={blankEdition ? 280 : 230}
-          color={blankEdition ? theme.semantic.color.primary : "rgba(255,255,255,0.28)"}
-          style={blankEdition ? { opacity: 0.13 } : undefined}
-        />
-      </View>
       <View
         style={[
           styles.coverTopLine,
@@ -185,21 +190,14 @@ function MagazineCover({ issue, imageUrl }: { issue: MagazineIssue; imageUrl: st
           {issue.issueLabel}
         </ShoplyText>
         <ShoplyText variant="caption" style={coverText}>
-          SHOPLY / NO. {issue.revision.revisionNumber}
+          NO. {issue.revision.revisionNumber}
         </ShoplyText>
       </View>
-      {blankEdition ? (
-        <View style={styles.blankCoverAside}>
-          <ShoplyText variant="caption" color="primary">
-            BUILD YOUR POINT OF VIEW · {issue.baseLayout.toUpperCase()}
-          </ShoplyText>
-        </View>
-      ) : null}
       <View
         style={[
           styles.coverCaptionPanel,
           blankEdition
-            ? { borderColor: theme.semantic.color.primary }
+            ? { borderColor: theme.semantic.color.borderStrong }
             : { backgroundColor: theme.semantic.color.mediaScrimStrong }
         ]}
       >
@@ -227,82 +225,16 @@ function MagazineCover({ issue, imageUrl }: { issue: MagazineIssue; imageUrl: st
   );
 }
 
-function BlankCoverGrid({ color }: { color: string }) {
-  return (
-    <View style={styles.blankCoverGrid}>
-      {[0, 1, 2, 3, 4, 5].map((column) => (
-        <View key={column} style={[styles.blankCoverGridLine, { backgroundColor: color }]} />
-      ))}
-    </View>
-  );
-}
-
-function WordmarkBoundary({
-  index,
-  issueLabel,
-  scrollY
-}: {
-  index: number;
-  issueLabel: string;
-  scrollY: SharedValue<number>;
-}) {
-  const theme = useShoplyTheme();
-  const reduceMotion = useReducedMotion();
-  const estimatedCenter = 720 + index * 980;
-  const direction = index % 2 === 0 ? 1 : -1;
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [
-      {
-        translateX: reduceMotion
-          ? 0
-          : interpolate(
-              scrollY.value,
-              [estimatedCenter - 520, estimatedCenter + 520],
-              [-WORDMARK_DISTANCE * direction, WORDMARK_DISTANCE * direction],
-              Extrapolation.CLAMP
-            )
-      }
-    ]
-  }));
-
-  return (
-    <View
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-      style={[
-        styles.wordmarkRail,
-        {
-          backgroundColor: theme.semantic.color.primarySoft,
-          borderColor: theme.semantic.color.primary
-        }
-      ]}
-    >
-      <Animated.View style={[styles.wordmarkTrack, animatedStyle]}>
-        <ShoplyText style={[styles.wordmarkIndex, { color: theme.semantic.color.primary }]}>
-          {String(index + 1).padStart(2, "0")}
-        </ShoplyText>
-        <ShoplyWordmark width={228} style={{ opacity: 0.26 }} />
-        <ShoplyText
-          variant="caption"
-          style={[styles.wordmarkCopy, { color: theme.semantic.color.primary }]}
-          numberOfLines={1}
-        >
-          쇼핑을 쇼핑답게 · {issueLabel} · THE SHOPLY EDIT
-        </ShoplyText>
-        <ShoplyWordmark width={150} style={{ opacity: 0.13 }} />
-      </Animated.View>
-    </View>
-  );
-}
-
 function MagazineSectionView({
   section,
   sectionIndex,
-  issueLabel,
+  sectionCount,
   layout,
+  cadence,
   dealsByItem,
   canEdit,
   onEditBlock,
+  onEditSection,
   onRegenerateBlock,
   regeneratingBlockId,
   onSelectReview,
@@ -312,11 +244,13 @@ function MagazineSectionView({
 }: {
   section: MagazineSection;
   sectionIndex: number;
-  issueLabel: string;
+  sectionCount: number;
   layout: MagazineLayout;
+  cadence: MagazineIssue["cadence"];
   dealsByItem: Map<string, MagazineDeal>;
   canEdit: boolean;
   onEditBlock?: (block: MagazineEditorialBlock) => void;
+  onEditSection?: (section: MagazineSection) => void;
   onRegenerateBlock?: (block: MagazineEditorialBlock) => void;
   regeneratingBlockId?: string | null;
   onSelectReview?: (itemId: string) => void;
@@ -327,47 +261,37 @@ function MagazineSectionView({
   const theme = useShoplyTheme();
   return (
     <View accessibilityLabel={`${section.title} 섹션`} style={styles.section}>
-      {!canEdit ? (
-        <View
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          pointerEvents="none"
-          style={styles.sectionRunningType}
-        >
-          <ShoplyText
-            variant="caption"
-            style={[styles.sectionRunningTypeText, { color: theme.semantic.color.primary }]}
-          >
-            SHOPLY EDITORIAL · SECTION {String(sectionIndex + 1).padStart(2, "0")}
-          </ShoplyText>
-        </View>
-      ) : null}
       <View style={styles.sectionHeading}>
-        <View style={[styles.issueNumber, { backgroundColor: theme.semantic.color.primary }]}>
-          <ShoplyText variant="caption" style={{ color: theme.semantic.color.textInverse }}>
-            {String(section.sortOrder + 1).padStart(2, "0")}
-          </ShoplyText>
-        </View>
         <View style={{ flex: 1 }}>
-          {section.kicker ? (
+          <View style={styles.sectionFolioRow}>
             <ShoplyText variant="caption" color="primary" style={styles.uppercase}>
-              {section.kicker}
+              {section.kicker ?? "THE SHOPLY EDIT"}
             </ShoplyText>
-          ) : null}
-          <ShoplyText style={[styles.sectionTitle, layout === "zine" ? styles.zineTitle : null]}>
-            {section.title}
-          </ShoplyText>
-          <View style={styles.sectionTitleRule}>
-            <View
-              style={[
-                styles.sectionTitleRuleLine,
-                { backgroundColor: theme.semantic.color.primary }
-              ]}
-            />
-            <ShoplyText variant="caption" color="primary" style={styles.uppercase}>
-              THE SHOPLY EDIT / {layout.toUpperCase()}
+            <ShoplyText variant="caption" color="textMuted" style={styles.folioNumerals}>
+              {String(sectionIndex + 1).padStart(2, "0")} /{" "}
+              {String(sectionCount).padStart(2, "0")}
             </ShoplyText>
           </View>
+          <View style={styles.sectionTitleRow}>
+            <ShoplyText style={[styles.sectionTitle, layout === "zine" ? styles.zineTitle : null]}>
+              {section.title}
+            </ShoplyText>
+            {canEdit && onEditSection ? (
+              <Button
+                accessibilityLabel={`${section.title} 섹션명 바꾸기`}
+                icon={<Edit3 size={17} color={theme.semantic.color.primary} />}
+                onPress={() => onEditSection(section)}
+                size="icon"
+                variant="tertiary"
+              />
+            ) : null}
+          </View>
+          <View
+            style={[
+              styles.sectionTitleRule,
+              { backgroundColor: theme.semantic.color.borderStrong }
+            ]}
+          />
           {section.intro ? (
             <ShoplyText variant="bodyMd" color="textMuted" style={styles.sectionIntro}>
               {section.intro}
@@ -390,6 +314,7 @@ function MagazineSectionView({
             item={item}
             index={index}
             layout={layout}
+            cadence={cadence}
             deal={dealsByItem.get(item.id)}
             canEdit={canEdit}
             onEditBlock={onEditBlock}
@@ -403,16 +328,6 @@ function MagazineSectionView({
           />
         ))}
       </View>
-      {!canEdit ? (
-        <View style={[styles.sectionFolio, { borderColor: theme.semantic.color.borderStrong }]}>
-          <ShoplyText variant="caption" color="textMuted" style={styles.uppercase}>
-            SHOPLY · {issueLabel}
-          </ShoplyText>
-          <ShoplyText style={[styles.sectionFolioNumber, { color: theme.semantic.color.primary }]}>
-            {String(sectionIndex + 1).padStart(2, "0")}
-          </ShoplyText>
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -421,6 +336,7 @@ function MagazineItemCard({
   item,
   index,
   layout,
+  cadence,
   deal,
   canEdit,
   onEditBlock,
@@ -435,6 +351,7 @@ function MagazineItemCard({
   item: MagazineItem;
   index: number;
   layout: MagazineLayout;
+  cadence: MagazineIssue["cadence"];
   deal?: MagazineDeal;
   canEdit: boolean;
   onEditBlock?: (block: MagazineEditorialBlock) => void;
@@ -448,9 +365,10 @@ function MagazineItemCard({
 }) {
   const theme = useShoplyTheme();
   const facts = item.facts;
+  const authorNickname = displayNickname(facts?.authorNickname, "shoply_editor");
   const sourceLabel = recommendationSourceLabel(item.recommendationSource);
-  const placement = editorialPlacement(layout, index);
-  const sideBySide = placement === "side";
+  const placement = editorialPlacement(layout, index, cadence);
+  const sideBySide = placement === "side" || placement === "sideReverse";
   const cardStyle = [
     styles.itemCard,
     layout === "edit" ? styles.editCard : layout === "zine" ? styles.zineCard : styles.atelierCard,
@@ -458,6 +376,7 @@ function MagazineItemCard({
     placement === "compact" ? styles.compactCard : null,
     placement === "offset" ? styles.offsetCard : null,
     sideBySide ? styles.sideCard : null,
+    placement === "sideReverse" ? styles.sideReverseCard : null,
     layout === "zine" && index % 2 === 1 ? styles.zineCardTiltRight : null
   ];
   const photoFrameStyle = [
@@ -489,21 +408,13 @@ function MagazineItemCard({
             photoFrameStyle,
             styles.blankPhoto,
             {
-              backgroundColor: theme.semantic.color.primarySoft,
-              borderColor: theme.semantic.color.primary
+              backgroundColor: theme.semantic.color.surfaceMuted,
+              borderColor: theme.semantic.color.borderStrong
             }
           ]}
         >
-          <View style={styles.blankSlotHeader}>
-            <ShoplyText variant="caption" color="primary">
-              GRID SLOT
-            </ShoplyText>
-            <ShoplyText style={[styles.blankSlotNumber, { color: theme.semantic.color.primary }]}>
-              {String(index + 1).padStart(2, "0")}
-            </ShoplyText>
-          </View>
-          <View style={[styles.blankPlus, { backgroundColor: theme.semantic.color.primary }]}>
-            <Plus size={22} color={theme.semantic.color.textInverse} />
+          <View style={[styles.blankPlus, { backgroundColor: theme.semantic.color.primarySoft }]}>
+            <Plus size={22} color={theme.semantic.color.primary} />
           </View>
           <ShoplyText variant="labelLg" color="primary">
             내 리뷰 놓기
@@ -534,7 +445,7 @@ function MagazineItemCard({
     <View style={cardStyle}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${facts?.productName ?? "잡지 속"} 리뷰 상세 보기`}
+        accessibilityLabel={`${facts?.productName ?? "매거진 속"} 리뷰 상세 보기`}
         accessibilityState={{ disabled: canEdit || !item.reviewId || !onOpenReview }}
         disabled={canEdit || !item.reviewId || !onOpenReview}
         onPress={() => item.reviewId && onOpenReview?.(item.reviewId)}
@@ -556,16 +467,9 @@ function MagazineItemCard({
           />
         ) : (
           <View style={styles.photoFallback}>
-            <ShoplySMonogram size={54} color={theme.semantic.color.primary} />
+            <ShoplyWordmark width={96} />
           </View>
         )}
-        {layout === "zine" ? (
-          <View style={[styles.zineNumber, { backgroundColor: theme.semantic.color.primary }]}>
-            <ShoplyText variant="labelLg" style={{ color: theme.semantic.color.textInverse }}>
-              {String(index + 1).padStart(2, "0")}
-            </ShoplyText>
-          </View>
-        ) : null}
       </Pressable>
 
       <View
@@ -576,11 +480,19 @@ function MagazineItemCard({
         ]}
       >
         <View style={styles.sourceRow}>
-          <View style={[styles.sourcePill, { backgroundColor: theme.semantic.color.primarySoft }]}>
-            <ShoplyText variant="caption" color="primary">
-              {sourceLabel}
-            </ShoplyText>
-          </View>
+          <ShoplyText variant="caption" color="primary" style={styles.folioNumerals}>
+            FIG. {String(index + 1).padStart(2, "0")}
+          </ShoplyText>
+          <View
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            style={[styles.sourceRule, { backgroundColor: theme.semantic.color.borderStrong }]}
+          />
+          <ShoplyText variant="caption" color="textMuted">
+            {sourceLabel}
+          </ShoplyText>
+        </View>
+        <View style={styles.badgeRow}>
           {disclosure !== "none" ? <DisclosureBadge compact state={disclosure} /> : null}
           {facts?.purchaseVerifiedStatus === "verified" ? (
             <View
@@ -636,11 +548,6 @@ function MagazineItemCard({
           </View>
         ) : null}
 
-        <ShoplyText variant="caption" color="textMuted" style={styles.factualCaption}>
-          〈{facts?.merchantName ?? "SHOPLY"}, {facts?.brandName ?? "BRAND"} ·{" "}
-          {facts?.productName ?? "ITEM"}〉
-        </ShoplyText>
-
         {layout === "edit" && facts?.purchasePrice != null ? (
           <View style={styles.priceRow}>
             <ShoplyText variant="titleMd">
@@ -678,6 +585,11 @@ function MagazineItemCard({
           />
         ) : null}
 
+        <ShoplyText variant="caption" color="textMuted" style={styles.factualCaption}>
+          〈{facts?.merchantName ?? "SHOPLY"}, {facts?.brandName ?? "BRAND"} ·{" "}
+          {facts?.productName ?? "ITEM"}〉
+        </ShoplyText>
+
         {deal ? (
           <View style={[styles.dealPanel, { borderColor: theme.semantic.color.dangerFill }]}>
             <ShoplyText variant="labelMd" color="danger">
@@ -691,13 +603,13 @@ function MagazineItemCard({
 
         <Pressable
           accessibilityRole="link"
-          accessibilityLabel={`${facts?.authorNickname ?? "작성자"} 리뷰 원문 보기`}
+          accessibilityLabel={`${authorNickname} 리뷰 원문 보기`}
           disabled={!item.reviewId || !onOpenReview}
           onPress={() => item.reviewId && onOpenReview?.(item.reviewId)}
           style={styles.photoCredit}
         >
           <ShoplyText variant="caption" color="textMuted">
-            PHOTO / @{facts?.authorNickname ?? "shoply_editor"} · 원문 보기
+            PHOTO / {authorNickname} · 원문 보기
           </ShoplyText>
         </Pressable>
       </View>
@@ -725,7 +637,7 @@ function EditorialCopy({
   const theme = useShoplyTheme();
   if (!block) return null;
   return (
-    <View style={styles.copyBlock}>
+    <View style={[styles.copyBlock, body ? styles.bodyBlock : null]}>
       <ShoplyText
         variant={body || emphasis === "compact" ? "bodyMd" : "bodyLg"}
         style={[
@@ -761,7 +673,23 @@ function EditorialCopy({
   );
 }
 
-function editorialPlacement(layout: MagazineLayout, index: number) {
+function editorialPlacement(
+  layout: MagazineLayout,
+  index: number,
+  cadence: MagazineIssue["cadence"]
+) {
+  if (cadence === "monthly") {
+    const monthlyRhythm = layout === "atelier"
+      ? ["lead", "side", "offset", "sideReverse", "lead"]
+      : layout === "zine"
+        ? ["lead", "offset", "sideReverse", "side", "lead"]
+        : ["side", "lead", "sideReverse", "offset", "side"];
+    return monthlyRhythm[index % monthlyRhythm.length] as
+      | "lead"
+      | "side"
+      | "offset"
+      | "sideReverse";
+  }
   if (layout === "edit") {
     if (index % 5 === 0) return "side" as const;
     return "compact" as const;
@@ -812,27 +740,7 @@ function numericCrop(payload: Record<string, unknown> | undefined, key: string, 
 const styles = StyleSheet.create({
   atelierCard: { width: "62%" },
   atelierGrid: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between" },
-  blankCoverAside: {
-    left: -56,
-    pointerEvents: "none",
-    position: "absolute",
-    top: 270,
-    transform: [{ rotate: "-90deg" }],
-    width: 250
-  },
-  blankCoverGrid: {
-    bottom: 0,
-    flexDirection: "row",
-    justifyContent: "space-between",
-    left: 20,
-    opacity: 0.09,
-    pointerEvents: "none",
-    position: "absolute",
-    right: 20,
-    top: 0
-  },
-  blankCoverGridLine: { height: "100%", width: StyleSheet.hairlineWidth },
-  blankCoverMonogram: { left: -92, top: 96 },
+  badgeRow: { alignItems: "center", flexDirection: "row", flexWrap: "wrap", gap: 6 },
   blankEditionCover: { height: 540 },
   blankPhoto: {
     alignItems: "center",
@@ -849,22 +757,19 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     width: 44
   },
-  blankSlotHeader: {
-    alignItems: "flex-start",
-    flexDirection: "row",
-    justifyContent: "space-between",
-    left: 10,
-    position: "absolute",
-    right: 10,
-    top: 8
-  },
-  blankSlotNumber: { fontFamily: "Georgia", fontSize: 22, fontWeight: "700", lineHeight: 24 },
   blankTextRule: { height: StyleSheet.hairlineWidth, width: "100%" },
-  bodyCopy: { lineHeight: 23 },
-  captionCopy: { fontFamily: "Georgia", lineHeight: 26 },
+  bodyBlock: { marginTop: 2 },
+  bodyCopy: { fontSize: 15, lineHeight: 24 },
+  captionCopy: {
+    fontFamily: "Georgia",
+    fontSize: 18,
+    fontWeight: "700",
+    letterSpacing: -0.25,
+    lineHeight: 25
+  },
   compactCard: { width: "47%" },
   compactPhoto: { aspectRatio: 0.76, minHeight: 200 },
-  compactCopy: { fontSize: 14, lineHeight: 20 },
+  compactCopy: { fontSize: 14, lineHeight: 21 },
   copyActions: { flexDirection: "row", gap: 4, marginTop: 4 },
   copyBlock: { gap: 2 },
   cover: { height: 610, justifyContent: "space-between", overflow: "hidden", padding: 20 },
@@ -876,7 +781,6 @@ const styles = StyleSheet.create({
     padding: 18
   },
   coverLines: { gap: 3, marginTop: 6 },
-  coverMonogram: { left: -74, pointerEvents: "none", position: "absolute", top: 86 },
   coverText: {
     color: "#FFFFFF",
     textShadowColor: "rgba(0,0,0,0.35)",
@@ -900,75 +804,75 @@ const styles = StyleSheet.create({
   dealBadge: { borderRadius: 4, paddingHorizontal: 7, paddingVertical: 4 },
   dealPanel: { borderLeftWidth: 3, gap: 2, marginTop: 6, paddingLeft: 10 },
   disclosureRow: {
+    alignItems: "flex-start",
     flexDirection: "row",
     gap: 12,
     justifyContent: "space-between",
     paddingHorizontal: 20,
-    paddingVertical: 12
+    paddingVertical: 10
   },
+  disclosureCopy: { flex: 1, lineHeight: 17 },
+  disclosureStatus: { flexShrink: 0 },
   editCard: { width: "48%" },
   editGrid: { flexDirection: "row", flexWrap: "wrap", justifyContent: "space-between" },
   editorLetter: {
     borderLeftWidth: 2,
-    gap: 12,
+    gap: 10,
     marginHorizontal: 26,
-    marginVertical: 46,
-    paddingLeft: 20
+    marginVertical: 30,
+    paddingLeft: 18
   },
-  factualCaption: { fontFamily: "Georgia", marginTop: 2 },
-  itemCard: { marginBottom: 38 },
-  itemMeta: { gap: 9, paddingTop: 10 },
-  issueNumber: { alignItems: "center", height: 30, justifyContent: "center", width: 30 },
+  factualCaption: { fontFamily: "Georgia", lineHeight: 18, marginTop: 3 },
+  folioNumerals: { fontVariant: ["tabular-nums"], letterSpacing: 1 },
+  itemCard: { marginBottom: 28 },
+  itemMeta: { gap: 8, paddingTop: 10 },
   itemEditActions: { alignItems: "center", flexDirection: "row", flexWrap: "wrap", gap: 2 },
-  leadCaptionCopy: { fontSize: 23, letterSpacing: -0.5, lineHeight: 30 },
+  leadCaptionCopy: { fontSize: 25, letterSpacing: -0.65, lineHeight: 31 },
   leadCard: { width: "100%" },
-  leadPhoto: { aspectRatio: 0.9, minHeight: 360 },
-  leadMeta: { alignSelf: "flex-end", width: "84%" },
+  leadPhoto: { aspectRatio: 0.9, marginHorizontal: -20, minHeight: 360, width: "auto" },
+  leadMeta: { alignSelf: "flex-end", width: "86%" },
   offsetCard: { marginLeft: "34%", width: "66%" },
   offsetPhoto: { aspectRatio: 0.88, minHeight: 250 },
-  photoCredit: { minHeight: 34, justifyContent: "center" },
+  photoCredit: { justifyContent: "center", minHeight: 30 },
   photoFallback: { alignItems: "center", flex: 1, justifyContent: "center" },
   photoFrame: { alignSelf: "stretch", flexShrink: 0, overflow: "hidden", width: "100%" },
   priceRow: { alignItems: "center", flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  scroll: { flex: 1 },
   scrollContent: {},
   stickyHeader: {
     paddingVertical: 2
   },
-  section: { overflow: "hidden", paddingHorizontal: 20, paddingVertical: 18, position: "relative" },
-  sectionFolio: {
+  section: { paddingBottom: 6, paddingHorizontal: 20, paddingTop: 22, position: "relative" },
+  sectionDivider: { height: StyleSheet.hairlineWidth, marginHorizontal: 20 },
+  sectionFolioRow: {
     alignItems: "center",
-    borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
     justifyContent: "space-between",
-    marginTop: 12,
-    paddingTop: 12
+    marginBottom: 5
   },
-  sectionFolioNumber: { fontFamily: "Georgia", fontSize: 24, fontWeight: "700", lineHeight: 28 },
-  sectionHeading: { alignItems: "flex-start", flexDirection: "row", gap: 12, marginBottom: 34 },
-  sectionIntro: { alignSelf: "flex-end", lineHeight: 22, marginTop: 10, width: "82%" },
-  sectionRunningType: {
-    pointerEvents: "none",
-    position: "absolute",
-    right: -92,
-    top: 300,
-    transform: [{ rotate: "90deg" }],
-    width: 220,
-    zIndex: 2
+  sectionHeading: { marginBottom: 22 },
+  sectionIntro: {
+    alignSelf: "flex-end",
+    fontSize: 15,
+    lineHeight: 24,
+    marginTop: 10,
+    width: "86%"
   },
-  sectionRunningTypeText: { letterSpacing: 1.6, opacity: 0.46 },
   sectionTitle: {
+    flex: 1,
     fontFamily: "Georgia",
     fontSize: 32,
     fontWeight: "700",
     letterSpacing: -1.2,
     lineHeight: 38
   },
-  sectionTitleRule: { alignItems: "center", flexDirection: "row", gap: 8, marginTop: 10 },
-  sectionTitleRuleLine: { height: 2, width: 28 },
-  serifBody: { fontFamily: "Georgia", lineHeight: 28 },
-  sideCard: { alignItems: "flex-start", flexDirection: "row", gap: 14, width: "100%" },
+  sectionTitleRow: { alignItems: "center", flexDirection: "row", gap: 8 },
+  sectionTitleRule: { height: StyleSheet.hairlineWidth, marginTop: 12, width: 44 },
+  serifBody: { fontFamily: "Georgia", fontSize: 16, fontWeight: "400", lineHeight: 27 },
+  sideCard: { alignItems: "stretch", flexDirection: "row", gap: 14, width: "100%" },
   sideMeta: { flex: 1, paddingTop: 0 },
-  sidePhoto: { aspectRatio: 0.76, minHeight: 236, width: "52%" },
+  sidePhoto: { minHeight: 236, width: "48%" },
+  sideReverseCard: { flexDirection: "row-reverse" },
   sourcePill: {
     alignItems: "center",
     borderRadius: 999,
@@ -976,39 +880,13 @@ const styles = StyleSheet.create({
     minHeight: 24,
     paddingHorizontal: 8
   },
-  sourceRow: { alignItems: "center", flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  sourceRow: { alignItems: "center", flexDirection: "row", gap: 8 },
+  sourceRule: { flex: 1, height: StyleSheet.hairlineWidth },
   uppercase: { letterSpacing: 1.2 },
-  wordmarkRail: {
-    alignItems: "center",
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    height: 92,
-    justifyContent: "center",
-    overflow: "hidden",
-    pointerEvents: "none"
-  },
-  wordmarkCopy: { letterSpacing: 1.5, minWidth: 272, textTransform: "uppercase" },
-  wordmarkIndex: { fontFamily: "Georgia", fontSize: 38, fontWeight: "700", lineHeight: 42 },
-  wordmarkTrack: {
-    alignItems: "center",
-    flexDirection: "row",
-    gap: 22,
-    justifyContent: "center",
-    width: SCREEN_WIDTH + 420
-  },
+  viewer: { flex: 1, overflow: "hidden" },
   zineCard: { transform: [{ rotate: "-1deg" }], width: "70%" },
   zineCardTiltRight: { transform: [{ rotate: "1.6deg" }] },
   zineGrid: { flexDirection: "row", flexWrap: "wrap", paddingHorizontal: 2 },
-  zineNumber: {
-    alignItems: "center",
-    bottom: 10,
-    height: 38,
-    justifyContent: "center",
-    position: "absolute",
-    right: -7,
-    transform: [{ rotate: "6deg" }],
-    width: 42
-  },
   zineTitle: {
     fontFamily: undefined,
     fontSize: 38,

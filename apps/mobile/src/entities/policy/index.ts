@@ -1,11 +1,9 @@
 export {
   fetchPolicyConsentState,
   getCurrentConsent,
-  getMissingRequiredPolicies,
-  isPolicyConsented,
   isPolicyRequired,
+  policyKeys,
   policyScopeLabel,
   recordPolicyConsent,
   usePolicyConsentState
 } from "./api/policy-queries";
-export type { PolicyConsentState } from "./api/policy-queries";

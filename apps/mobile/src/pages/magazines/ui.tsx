@@ -1,8 +1,8 @@
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { router, type Href } from "expo-router";
-import { Plus, X } from "lucide-react-native";
-import { useEffect, useMemo, useState } from "react";
+import { ChevronRight, Plus, X } from "lucide-react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -14,58 +14,56 @@ import {
   View
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import Animated, {
-  Extrapolation,
-  interpolate,
-  type SharedValue,
-  useAnimatedScrollHandler,
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue
-} from "react-native-reanimated";
+import { useReducedMotion } from "react-native-reanimated";
 import {
   Button,
   KeyboardAwareBottomSheet,
+  SearchField,
   ShoplyText,
   Skeleton,
   useShoplyTheme
 } from "@shoply/design-system";
 import {
-  useDiscoverMagazines,
+  SelectionPrivacyBadge,
   useMyMagazines,
-  useSubscribedMagazines,
   isMagazineGeneratingStatus,
   type MagazineSummary
 } from "@/entities/magazine";
 import { captureActionEventsQuietly } from "@/features/event-capture";
 import { useCreateMagazine } from "@/features/magazine-create";
-import { useMagazineSubscription } from "@/features/magazine-subscribe";
 import { userFacingErrorMessage } from "@/shared/api/errors";
 import type { MagazineLayout } from "@/shared/api/generated/shoply";
-import { ShoplySMonogram, ShoplyWordmark } from "@/shared/ui/brand";
+import { useScrollResponsiveChrome } from "@/shared/ui/scroll-responsive-chrome";
+import { CreatorSelectionRail } from "@/widgets/creator-selection-rail";
+import { filterEditions, sortEditionsByRecent } from "./lib/edition-list";
 
 const SCREEN_WIDTH = Dimensions.get("window").width;
 const HERO_WIDTH = Math.min(350, SCREEN_WIDTH - 50);
 const EDITION_GRID_WIDTH = SCREEN_WIDTH - 40;
 const EDITION_GRID_GAP = 10;
+const EDITION_PAGE_GAP = 12;
+const EDITION_FIRST_PAGE_LIMIT = 4;
+const EDITION_OVERFLOW_PAGE_LIMIT = 6;
 const EDITION_NARROW_WIDTH = Math.floor((EDITION_GRID_WIDTH - EDITION_GRID_GAP) * 0.38);
 const EDITION_WIDE_WIDTH = EDITION_GRID_WIDTH - EDITION_GRID_GAP - EDITION_NARROW_WIDTH - 2;
 const EDITION_HALF_WIDTH = Math.floor((EDITION_GRID_WIDTH - EDITION_GRID_GAP - 2) / 2);
+const EDITION_PRIMARY_HEIGHT = 268;
+const EDITION_SECONDARY_HEIGHT = 244;
+const EDITION_ARROW_SIZE = 48;
+const EDITION_ARROW_EDGE_INSET = 8;
+const EDITION_MAX_GRID_HEIGHT =
+  EDITION_PRIMARY_HEIGHT + EDITION_GRID_GAP * 2 + EDITION_SECONDARY_HEIGHT * 2;
+const EDITION_PAGE_SNAP_INTERVAL = EDITION_GRID_WIDTH + EDITION_PAGE_GAP;
 const TEMPLATE_CARD_WIDTH = SCREEN_WIDTH - 56;
 const MAGAZINE_SECTION_LIMIT = 5;
 
 export function MagazinesPage() {
   const theme = useShoplyTheme();
+  const scrollMotion = useScrollResponsiveChrome();
   const mine = useMyMagazines();
-  const subscriptions = useSubscribedMagazines();
-  const discover = useDiscoverMagazines();
-  const subscription = useMagazineSubscription();
   const createMagazine = useCreateMagazine();
-  const scrollY = useSharedValue(0);
-  const scrollHandler = useAnimatedScrollHandler((event) => {
-    scrollY.value = event.contentOffset.y;
-  });
   const [cadence, setCadence] = useState<"weekly" | "monthly" | "edition">("monthly");
+  const [editionQuery, setEditionQuery] = useState("");
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
 
   const mineByCadence = useMemo(
@@ -76,21 +74,23 @@ export function MagazinesPage() {
       weekly: (mine.data ?? []).filter(
         (issue) => issue.issueType === "automatic" && issue.cadence === "weekly"
       ),
-      edition: (mine.data ?? []).filter((issue) => issue.issueType === "custom")
+      edition: sortEditionsByRecent(
+        (mine.data ?? []).filter((issue) => issue.issueType === "custom")
+      )
     }),
     [mine.data]
   );
-  const heroIssues = (cadence === "edition" ? mineByCadence.edition : mineByCadence[cadence]).slice(
-    0,
-    MAGAZINE_SECTION_LIMIT
+  const filteredEditions = useMemo(
+    () => filterEditions(mineByCadence.edition, editionQuery),
+    [editionQuery, mineByCadence.edition]
   );
+  const heroIssues =
+    cadence === "edition"
+      ? filteredEditions
+      : mineByCadence[cadence].slice(0, MAGAZINE_SECTION_LIMIT);
 
   useEffect(() => {
-    const visible = [
-      ...heroIssues.slice(0, 2),
-      ...(subscriptions.data ?? []).slice(0, 2),
-      ...(discover.data ?? []).slice(0, 3)
-    ];
+    const visible = heroIssues.slice(0, 2);
     if (!visible.length) return;
     captureActionEventsQuietly(
       visible.map((issue) => ({
@@ -101,90 +101,74 @@ export function MagazinesPage() {
         payload: { issueType: issue.issueType, cadence: issue.cadence }
       }))
     );
-    captureActionEventsQuietly(
-      (subscriptions.data ?? []).slice(0, 4).map((issue) => ({
-        eventType: "subscription_impression" as const,
-        targetType: "magazine_series",
-        targetId: issue.owner.userId,
-        sourceSurface: "magazine_home",
-        payload: { latestIssueId: issue.id }
-      }))
-    );
-  }, [discover.data, heroIssues, subscriptions.data]);
+  }, [heroIssues]);
 
   return (
     <SafeAreaView
       style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
       edges={["top"]}
     >
-      <Animated.ScrollView
+      <ScrollView
         contentContainerStyle={styles.content}
-        onScroll={scrollHandler}
-        scrollEventThrottle={16}
+        keyboardShouldPersistTaps="handled"
+        onScroll={(event) => {
+          scrollMotion?.reportScrollOffset(event.nativeEvent.contentOffset.y);
+        }}
+        scrollEventThrottle={32}
         showsVerticalScrollIndicator={false}
       >
-        <MagazineMasthead scrollY={scrollY} />
-
-        <EditorialSectionHeading index="01" eyebrow="MY SELECTIONS" title="나의 셀렉션" />
+        <EditorialSectionHeading title="매거진" />
         <CadenceSelector value={cadence} onChange={setCadence} />
+        {cadence === "edition" ? (
+          <View style={styles.editionSearch}>
+            <SearchField
+              accessibilityLabel="에디션 제목 및 내용 검색"
+              autoCapitalize="none"
+              onChangeText={setEditionQuery}
+              onClear={() => setEditionQuery("")}
+              placeholder="에디션 제목과 내용 검색"
+              returnKeyType="search"
+              searchIconColor={theme.semantic.color.primary}
+              value={editionQuery}
+            />
+          </View>
+        ) : null}
 
         {mine.isPending ? (
           <HeroSkeleton />
         ) : cadence === "edition" ? (
-          <EditionShelf issues={heroIssues} onCreate={() => setTemplatePickerOpen(true)} />
+          heroIssues.length || !editionQuery.trim() ? (
+            <EditionShelf
+              issues={heroIssues}
+              onCreate={() => setTemplatePickerOpen(true)}
+              resetKey={editionQuery}
+            />
+          ) : (
+            <EditionSearchEmpty onClear={() => setEditionQuery("")} />
+          )
         ) : heroIssues.length ? (
           <ScrollView
-            accessibilityLabel={`${cadence === "monthly" ? "월간" : "주간"} 최신 잡지 슬라이드`}
+            accessibilityLabel={`${cadence === "monthly" ? "월간" : "주간"} 최신 매거진 슬라이드`}
             contentContainerStyle={styles.heroList}
             decelerationRate="fast"
             horizontal
             showsHorizontalScrollIndicator={false}
             snapToInterval={HERO_WIDTH + 14}
           >
-            {heroIssues.map((issue, index) => (
-              <HeroCover key={issue.id} issue={issue} index={index} />
+            {heroIssues.map((issue) => (
+              <HeroCover key={issue.id} issue={issue} />
             ))}
           </ScrollView>
         ) : (
           <EmptyShelf
-            title="아직 이 주기의 잡지가 없어요"
+            title="아직 이 주기의 매거진이 없어요"
             body="첫 자동호가 준비되면 이곳에 꽂아둘게요."
           />
         )}
 
-        <EditorialSectionHeading index="02" eyebrow="FOLLOWING EDITORS" title="구독한 사람들" />
-        <PeopleStrip
-          emptyTitle="아직 구독한 사람이 없어요"
-          emptyBody="둘러보기에서 마음에 드는 에디터를 구독해보세요."
-          issues={subscriptions.data ?? []}
-          loading={subscriptions.isPending}
-          onSubscribe={(issue) =>
-            subscription.mutate({ seriesId: issue.owner.userId, subscribed: issue.isSubscribed })
-          }
-        />
-
-        <EditorialSectionHeading index="03" eyebrow="HOT THIS MONTH" title="둘러보기" />
-        <PeopleStrip
-          emptyTitle="소개할 에디터를 고르는 중이에요"
-          emptyBody="공개 매거진이 준비되면 취향에 맞는 사람부터 보여드릴게요."
-          issues={discover.data ?? []}
-          loading={discover.isPending}
-          onSubscribe={(issue) =>
-            subscription.mutate({ seriesId: issue.owner.userId, subscribed: issue.isSubscribed })
-          }
-        />
-        {discover.isError ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => discover.refetch()}
-            style={styles.retryButton}
-          >
-            <ShoplyText variant="labelMd" color="primary">
-              둘러보기 다시 불러오기
-            </ShoplyText>
-          </Pressable>
-        ) : null}
-      </Animated.ScrollView>
+        <EditorialSectionHeading title="둘러보기" />
+        <CreatorSelectionRail sourceSurface="creator_discovery" />
+      </ScrollView>
 
       <KeyboardAwareBottomSheet
         visible={templatePickerOpen}
@@ -252,73 +236,11 @@ export function MagazinesPage() {
   );
 }
 
-function MagazineMasthead({ scrollY }: { scrollY: SharedValue<number> }) {
-  const theme = useShoplyTheme();
-  const reduceMotion = useReducedMotion();
-  const wordmarkStyle = useAnimatedStyle(() => ({
-    transform: [
-      {
-        translateX: reduceMotion
-          ? -10
-          : interpolate(scrollY.value, [0, 300], [-10, 46], Extrapolation.CLAMP)
-      }
-    ]
-  }));
-  return (
-    <View style={[styles.masthead, { borderColor: theme.semantic.color.borderStrong }]}>
-      <View style={styles.mastheadMeta}>
-        <ShoplyText variant="caption" color="primary" style={styles.eyebrow}>
-          SHOPLY EDITORIAL
-        </ShoplyText>
-        <ShoplyText variant="caption" color="textMuted">
-          GLOBAL · 2026
-        </ShoplyText>
-      </View>
-      <View style={styles.mastheadWordmarkRail}>
-        <Animated.View style={[styles.mastheadWordmarks, wordmarkStyle]}>
-          <ShoplyWordmark width={260} />
-          <ShoplyWordmark width={260} />
-        </Animated.View>
-      </View>
-      <View style={styles.mastheadBottom}>
-        <View style={styles.sloganBlock}>
-          <ShoplyText style={styles.sloganDisplay}>쇼핑을</ShoplyText>
-          <ShoplyText style={[styles.sloganDisplay, { color: theme.semantic.color.primary }]}>
-            쇼핑답게.
-          </ShoplyText>
-        </View>
-        <View style={[styles.mastheadNote, { borderColor: theme.semantic.color.borderStrong }]}>
-          <ShoplySMonogram size={38} />
-          <ShoplyText variant="caption" color="textMuted" style={styles.mastheadNoteCopy}>
-            취향과 활동을{`\n`}한 권의 시선으로
-          </ShoplyText>
-        </View>
-      </View>
-    </View>
-  );
-}
-
-function EditorialSectionHeading({
-  index,
-  eyebrow,
-  title
-}: {
-  index: string;
-  eyebrow: string;
-  title: string;
-}) {
+function EditorialSectionHeading({ title }: { title: string }) {
   const theme = useShoplyTheme();
   return (
     <View style={styles.editorialHeading}>
-      <View style={[styles.editorialIndex, { borderColor: theme.semantic.color.primary }]}>
-        <ShoplyText variant="caption" color="primary">
-          {index}
-        </ShoplyText>
-      </View>
       <View style={styles.editorialHeadingCopy}>
-        <ShoplyText variant="caption" color="primary" style={styles.eyebrow}>
-          {eyebrow}
-        </ShoplyText>
         <ShoplyText style={styles.sectionDisplay}>{title}</ShoplyText>
       </View>
       <View style={[styles.headingRule, { backgroundColor: theme.semantic.color.borderStrong }]} />
@@ -375,42 +297,54 @@ function CadenceSelector({
   );
 }
 
-function EditionShelf({ issues, onCreate }: { issues: MagazineSummary[]; onCreate: () => void }) {
+function EditionShelf({
+  issues,
+  onCreate,
+  resetKey
+}: {
+  issues: MagazineSummary[];
+  onCreate: () => void;
+  resetKey: string;
+}) {
   const theme = useShoplyTheme();
-  return (
-    <View accessibilityLabel="내 에디션 목록" style={styles.editionGrid}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="새 에디션 만들기"
-        onPress={onCreate}
-        style={({ pressed }) => [
-          styles.createEditionTile,
-          {
-            backgroundColor: theme.semantic.color.primarySoft,
-            borderColor: theme.semantic.color.primary,
-            opacity: pressed ? 0.8 : 1
-          }
-        ]}
-      >
-        <View style={styles.createEditionMeta}>
-          <ShoplyText variant="caption" color="primary">
-            CREATE
-          </ShoplyText>
-          <ShoplyText variant="caption" color="primary">
-            00
-          </ShoplyText>
-        </View>
-        <Plus size={58} strokeWidth={1.1} color={theme.semantic.color.primary} />
-        <View style={{ gap: 4 }}>
-          <ShoplyText style={styles.createEditionTitle}>새{`\n`}에디션</ShoplyText>
-          <ShoplyText variant="caption" color="textMuted">
-            세 가지 빈 지면 중 선택
-          </ShoplyText>
-        </View>
-      </Pressable>
-      {issues.length ? (
-        issues.map((issue, index) => <EditionTile key={issue.id} issue={issue} index={index} />)
-      ) : (
+  const reduceMotion = useReducedMotion();
+  const scrollRef = useRef<ScrollView>(null);
+  const [activePage, setActivePage] = useState(0);
+  const pages = useMemo(() => paginateEditionIssues(issues), [issues]);
+  const leadingIssueId = issues[0]?.id;
+  const hasOverflow = pages.length > 1;
+  const gridHeight = hasOverflow ? EDITION_MAX_GRID_HEIGHT : editionGridHeight(issues.length);
+
+  useEffect(() => {
+    setActivePage(0);
+    scrollRef.current?.scrollTo({ x: 0, animated: false });
+  }, [leadingIssueId, resetKey]);
+
+  useEffect(() => {
+    const lastPage = Math.max(0, pages.length - 1);
+    if (activePage <= lastPage) return;
+    setActivePage(lastPage);
+    scrollRef.current?.scrollTo({
+      x: lastPage * EDITION_PAGE_SNAP_INTERVAL,
+      animated: false
+    });
+  }, [activePage, pages.length]);
+
+  const moveToNextPage = () => {
+    const nextPage = Math.min(activePage + 1, pages.length - 1);
+    if (nextPage === activePage) return;
+    void Haptics.selectionAsync();
+    scrollRef.current?.scrollTo({
+      x: nextPage * EDITION_PAGE_SNAP_INTERVAL,
+      animated: !reduceMotion
+    });
+    setActivePage(nextPage);
+  };
+
+  if (!issues.length) {
+    return (
+      <View accessibilityLabel="내 에디션 목록" style={styles.editionGrid}>
+        <CreateEditionTile onPress={onCreate} />
         <View style={[styles.editionManifesto, { backgroundColor: "#111722" }]}>
           <ShoplyText variant="caption" style={styles.inverseText}>
             YOUR POINT OF VIEW
@@ -425,19 +359,143 @@ function EditionShelf({ issues, onCreate }: { issues: MagazineSummary[]; onCreat
             사진을 고르고, 문장을 다듬고, 직접 발행하세요.
           </ShoplyText>
         </View>
-      )}
+      </View>
+    );
+  }
+
+  return (
+    <View accessibilityLabel="내 에디션 목록" style={styles.editionShelf}>
+      <ScrollView
+        ref={scrollRef}
+        accessibilityLabel={`내 에디션 ${issues.length}개, 좌우로 넘기기`}
+        contentContainerStyle={styles.editionPagerContent}
+        decelerationRate="fast"
+        disableIntervalMomentum
+        directionalLockEnabled
+        horizontal
+        onMomentumScrollEnd={(event) => {
+          const page = Math.round(event.nativeEvent.contentOffset.x / EDITION_PAGE_SNAP_INTERVAL);
+          setActivePage(Math.min(Math.max(page, 0), pages.length - 1));
+        }}
+        showsHorizontalScrollIndicator={false}
+        snapToInterval={EDITION_PAGE_SNAP_INTERVAL}
+        style={[styles.editionPager, { height: gridHeight }]}
+      >
+        {pages.map((page, pageIndex) => (
+          <View
+            key={page[0]?.id ?? `edition-page-${pageIndex}`}
+            accessibilityLabel={`에디션 목록 ${pageIndex + 1}/${pages.length}`}
+            style={[styles.editionPageGrid, { height: gridHeight }]}
+          >
+            {pageIndex === 0 ? <CreateEditionTile onPress={onCreate} /> : null}
+            {page.map((issue, issueIndex) => (
+              <EditionTile
+                key={issue.id}
+                issue={issue}
+                primary={pageIndex === 0 && issueIndex === 0}
+              />
+            ))}
+          </View>
+        ))}
+      </ScrollView>
+      {activePage < pages.length - 1 ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`다음 에디션 목록, ${activePage + 2}/${pages.length}`}
+          hitSlop={8}
+          onPress={moveToNextPage}
+          style={({ pressed }) => [
+            styles.editionNextButton,
+            {
+              backgroundColor: theme.semantic.color.surface,
+              borderColor: theme.semantic.color.borderStrong,
+              opacity: pressed ? 0.72 : 0.96,
+              right:
+                activePage === 0
+                  ? 20 + (EDITION_HALF_WIDTH - EDITION_ARROW_SIZE) / 2
+                  : EDITION_ARROW_EDGE_INSET,
+              top:
+                activePage === 0
+                  ? EDITION_PRIMARY_HEIGHT +
+                    EDITION_GRID_GAP * 2 +
+                    EDITION_SECONDARY_HEIGHT +
+                    (EDITION_SECONDARY_HEIGHT - EDITION_ARROW_SIZE) / 2
+                  : Math.max(0, gridHeight / 2 - EDITION_ARROW_SIZE / 2)
+            }
+          ]}
+        >
+          <ChevronRight size={24} strokeWidth={1.8} color={theme.semantic.color.text} />
+        </Pressable>
+      ) : null}
+      {hasOverflow ? (
+        <ShoplyText
+          accessibilityLiveRegion="polite"
+          variant="caption"
+          color="textMuted"
+          style={styles.editionPageCount}
+        >
+          {activePage + 1} / {pages.length}
+        </ShoplyText>
+      ) : null}
     </View>
   );
 }
 
-function EditionTile({ issue, index }: { issue: MagazineSummary; index: number }) {
+function EditionSearchEmpty({ onClear }: { onClear: () => void }) {
+  return (
+    <View accessibilityLiveRegion="polite" style={styles.editionSearchEmpty}>
+      <ShoplyText variant="labelLg">일치하는 에디션이 없어요</ShoplyText>
+      <ShoplyText variant="bodyMd" color="textMuted">
+        제목이나 내용의 다른 단어로 검색해보세요.
+      </ShoplyText>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="에디션 검색어 지우기"
+        onPress={onClear}
+        style={({ pressed }) => [styles.editionSearchReset, { opacity: pressed ? 0.62 : 1 }]}
+      >
+        <ShoplyText variant="labelMd" color="primary">
+          검색어 지우기
+        </ShoplyText>
+      </Pressable>
+    </View>
+  );
+}
+
+function CreateEditionTile({ onPress }: { onPress: () => void }) {
   const theme = useShoplyTheme();
-  const tileStyle =
-    index === 0
-      ? styles.editionTilePrimary
-      : index % 4 === 3
-        ? styles.editionTileWide
-        : styles.editionTileSecondary;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="새 에디션 만들기"
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.createEditionTile,
+        {
+          backgroundColor: theme.semantic.color.primarySoft,
+          borderColor: theme.semantic.color.primary,
+          opacity: pressed ? 0.8 : 1
+        }
+      ]}
+    >
+      <View style={styles.createEditionMeta}>
+        <ShoplyText variant="caption" color="primary">
+          CREATE
+        </ShoplyText>
+      </View>
+      <Plus size={58} strokeWidth={1.1} color={theme.semantic.color.primary} />
+      <View style={{ gap: 4 }}>
+        <ShoplyText style={styles.createEditionTitle}>새{`\n`}에디션</ShoplyText>
+        <ShoplyText variant="caption" color="textMuted">
+          세 가지 빈 지면 중 선택
+        </ShoplyText>
+      </View>
+    </Pressable>
+  );
+}
+
+function EditionTile({ issue, primary = false }: { issue: MagazineSummary; primary?: boolean }) {
+  const theme = useShoplyTheme();
   return (
     <Pressable
       accessibilityRole="button"
@@ -445,7 +503,7 @@ function EditionTile({ issue, index }: { issue: MagazineSummary; index: number }
       onPress={() => openIssue(issue)}
       style={({ pressed }) => [
         styles.editionTile,
-        tileStyle,
+        primary ? styles.editionTilePrimary : styles.editionTileSecondary,
         { backgroundColor: theme.semantic.color.surfaceMuted, opacity: pressed ? 0.86 : 1 }
       ]}
     >
@@ -457,15 +515,7 @@ function EditionTile({ issue, index }: { issue: MagazineSummary; index: number }
           style={StyleSheet.absoluteFill}
           transition={160}
         />
-      ) : (
-        <View style={styles.editionMonogram}>
-          <ShoplySMonogram
-            size={94}
-            color={theme.semantic.color.primary}
-            style={{ opacity: 0.14 }}
-          />
-        </View>
-      )}
+      ) : null}
       <View
         style={[
           styles.editionTopLine,
@@ -479,21 +529,21 @@ function EditionTile({ issue, index }: { issue: MagazineSummary; index: number }
         <ShoplyText variant="caption" style={issue.coverImageUrl ? styles.inverseText : undefined}>
           {issue.issueLabel}
         </ShoplyText>
-        <ShoplyText
-          variant="caption"
-          style={issue.coverImageUrl ? styles.inverseText : { color: theme.semantic.color.primary }}
-        >
-          {issue.baseLayout.toUpperCase()}
-        </ShoplyText>
+        <View style={styles.editionTopMeta}>
+          <SelectionPrivacyBadge
+            visibility={issue.visibility}
+            inverse={Boolean(issue.coverImageUrl)}
+          />
+          <ShoplyText
+            variant="caption"
+            style={
+              issue.coverImageUrl ? styles.inverseText : { color: theme.semantic.color.primary }
+            }
+          >
+            {issue.baseLayout.toUpperCase()}
+          </ShoplyText>
+        </View>
       </View>
-      <ShoplyText
-        style={[
-          styles.editionSequence,
-          issue.coverImageUrl ? styles.inverseText : { color: theme.semantic.color.primary }
-        ]}
-      >
-        {String(index + 1).padStart(2, "0")}
-      </ShoplyText>
       <View
         style={[
           styles.editionCopy,
@@ -518,6 +568,26 @@ function EditionTile({ issue, index }: { issue: MagazineSummary; index: number }
       </View>
     </Pressable>
   );
+}
+
+function paginateEditionIssues(issues: MagazineSummary[]) {
+  const pages = [issues.slice(0, EDITION_FIRST_PAGE_LIMIT)];
+  for (
+    let index = EDITION_FIRST_PAGE_LIMIT;
+    index < issues.length;
+    index += EDITION_OVERFLOW_PAGE_LIMIT
+  ) {
+    pages.push(issues.slice(index, index + EDITION_OVERFLOW_PAGE_LIMIT));
+  }
+  return pages;
+}
+
+function editionGridHeight(issueCount: number) {
+  if (issueCount <= 1) return EDITION_PRIMARY_HEIGHT;
+  if (issueCount <= 3) {
+    return EDITION_PRIMARY_HEIGHT + EDITION_GRID_GAP + EDITION_SECONDARY_HEIGHT;
+  }
+  return EDITION_MAX_GRID_HEIGHT;
 }
 
 function TemplateCard({
@@ -677,7 +747,7 @@ function TemplatePreview({ layout }: { layout: MagazineLayout }) {
   );
 }
 
-function HeroCover({ issue, index }: { issue: MagazineSummary; index: number }) {
+function HeroCover({ issue }: { issue: MagazineSummary }) {
   const theme = useShoplyTheme();
   const generating = isMagazineGeneratingStatus(issue.status);
   return (
@@ -692,40 +762,29 @@ function HeroCover({ issue, index }: { issue: MagazineSummary; index: number }) 
     >
       {issue.coverImageUrl && !generating ? (
         <Image
-          accessibilityLabel="잡지 표지"
+          accessibilityLabel="매거진 표지"
           contentFit="cover"
           source={{ uri: issue.coverImageUrl }}
           style={StyleSheet.absoluteFill}
           transition={180}
         />
       ) : null}
-      <View style={styles.heroMonogram}>
-        <ShoplySMonogram
-          size={170}
-          color={generating ? theme.semantic.color.primary : "rgba(255,255,255,0.24)"}
-          style={generating ? { opacity: 0.14 } : undefined}
-        />
-      </View>
-      <View style={styles.heroSpine}>
-        <ShoplyText
-          variant="caption"
-          style={generating ? { color: theme.semantic.color.textMuted } : styles.inverseText}
-        >
-          SHOPLY · ISSUE {String(index + 1).padStart(2, "0")}
-        </ShoplyText>
-      </View>
       <View style={styles.heroTop}>
-        <View style={[styles.issueLabel, { backgroundColor: theme.semantic.color.primary }]}>
-          <ShoplyText variant="caption" style={styles.inverseText}>
-            {issue.issueLabel}
-          </ShoplyText>
-        </View>
         <ShoplyText
           variant="caption"
           style={generating ? { color: theme.semantic.color.primary } : styles.inverseText}
         >
-          {generating ? "EDITING" : issue.baseLayout.toUpperCase()}
+          {issue.issueLabel}
         </ShoplyText>
+        <View style={styles.heroTopMeta}>
+          <SelectionPrivacyBadge visibility={issue.visibility} inverse={!generating} />
+          <ShoplyText
+            variant="caption"
+            style={generating ? { color: theme.semantic.color.primary } : styles.inverseText}
+          >
+            {generating ? "EDITING" : issue.baseLayout.toUpperCase()}
+          </ShoplyText>
+        </View>
       </View>
       {generating ? (
         <View accessibilityLiveRegion="polite" style={styles.generatingCopy}>
@@ -752,107 +811,6 @@ function HeroCover({ issue, index }: { issue: MagazineSummary; index: number }) 
   );
 }
 
-function PeopleStrip({
-  issues,
-  loading,
-  emptyTitle,
-  emptyBody,
-  onSubscribe
-}: {
-  issues: MagazineSummary[];
-  loading: boolean;
-  emptyTitle: string;
-  emptyBody: string;
-  onSubscribe: (issue: MagazineSummary) => void;
-}) {
-  const people = uniquePeople(issues).slice(0, MAGAZINE_SECTION_LIMIT);
-  if (loading) return <RowSkeleton />;
-  if (!people.length) return <EmptyShelf title={emptyTitle} body={emptyBody} />;
-  return (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      contentContainerStyle={styles.peopleList}
-    >
-      {people.map((issue, index) => (
-        <PersonTile
-          key={issue.owner.userId}
-          issue={issue}
-          index={index}
-          onSubscribe={() => onSubscribe(issue)}
-        />
-      ))}
-    </ScrollView>
-  );
-}
-
-function PersonTile({
-  issue,
-  index,
-  onSubscribe
-}: {
-  issue: MagazineSummary;
-  index: number;
-  onSubscribe: () => void;
-}) {
-  const theme = useShoplyTheme();
-  return (
-    <View style={styles.personTile}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${issue.owner.nickname} 프로필 열기`}
-        onPress={() =>
-          router.push({ pathname: "/profile/[userId]", params: { userId: issue.owner.userId } })
-        }
-        style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
-      >
-        <View style={[styles.personPhoto, { backgroundColor: theme.semantic.color.surfaceMuted }]}>
-          {issue.owner.profileImageUrl ? (
-            <Image
-              accessibilityLabel={`${issue.owner.nickname} 프로필 사진`}
-              contentFit="cover"
-              source={{ uri: issue.owner.profileImageUrl }}
-              style={StyleSheet.absoluteFill}
-            />
-          ) : (
-            <ShoplySMonogram size={54} color={theme.semantic.color.primary} />
-          )}
-          <View style={[styles.personIndex, { backgroundColor: theme.semantic.color.primary }]}>
-            <ShoplyText variant="caption" style={styles.inverseText}>
-              {String(index + 1).padStart(2, "0")}
-            </ShoplyText>
-          </View>
-        </View>
-        <ShoplyText variant="labelLg" numberOfLines={1} style={styles.personName}>
-          @{issue.owner.nickname}
-        </ShoplyText>
-        <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-          {issue.issueLabel}
-        </ShoplyText>
-      </Pressable>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${issue.owner.nickname} ${issue.isSubscribed ? "구독 취소" : "구독"}`}
-        onPress={onSubscribe}
-        style={styles.subscribeAction}
-      >
-        <ShoplyText variant="caption" color="primary">
-          {issue.isSubscribed ? "구독 중 · Pick" : "구독 + Pick"}
-        </ShoplyText>
-      </Pressable>
-    </View>
-  );
-}
-
-function uniquePeople(issues: MagazineSummary[]) {
-  const seen = new Set<string>();
-  return issues.filter((issue) => {
-    if (seen.has(issue.owner.userId)) return false;
-    seen.add(issue.owner.userId);
-    return true;
-  });
-}
-
 function EmptyShelf({ title, body }: { title: string; body: string }) {
   return (
     <View style={styles.empty}>
@@ -868,16 +826,6 @@ function HeroSkeleton() {
   return (
     <View style={{ paddingHorizontal: 20 }}>
       <Skeleton height={500} radius={4} />
-    </View>
-  );
-}
-
-function RowSkeleton() {
-  return (
-    <View style={styles.rowSkeleton}>
-      <Skeleton height={132} width={132} radius={18} />
-      <Skeleton height={132} width={132} radius={18} />
-      <Skeleton height={132} width={132} radius={18} />
     </View>
   );
 }
@@ -914,11 +862,11 @@ const styles = StyleSheet.create({
     minHeight: 52
   },
   content: { paddingBottom: 132 },
-  createEditionMeta: { flexDirection: "row", justifyContent: "space-between", width: "100%" },
+  createEditionMeta: { flexDirection: "row", width: "100%" },
   createEditionTile: {
     borderStyle: "dashed",
     borderWidth: 1.5,
-    height: 268,
+    height: EDITION_PRIMARY_HEIGHT,
     justifyContent: "space-between",
     padding: 14,
     width: EDITION_NARROW_WIDTH
@@ -951,6 +899,37 @@ const styles = StyleSheet.create({
     gap: EDITION_GRID_GAP,
     paddingHorizontal: 20
   },
+  editionNextButton: {
+    alignItems: "center",
+    borderRadius: EDITION_ARROW_SIZE / 2,
+    borderWidth: StyleSheet.hairlineWidth,
+    height: EDITION_ARROW_SIZE,
+    justifyContent: "center",
+    position: "absolute",
+    right: EDITION_ARROW_EDGE_INSET,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
+    width: EDITION_ARROW_SIZE
+  },
+  editionPageCount: { marginTop: 8, textAlign: "center" },
+  editionPageGrid: {
+    alignContent: "flex-start",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: EDITION_GRID_GAP,
+    width: EDITION_GRID_WIDTH
+  },
+  editionPager: { flexGrow: 0 },
+  editionPagerContent: {
+    gap: EDITION_PAGE_GAP,
+    paddingHorizontal: 20
+  },
+  editionSearch: { marginBottom: 18, marginHorizontal: 20 },
+  editionSearchEmpty: { gap: 6, marginHorizontal: 20, minHeight: 180, paddingVertical: 44 },
+  editionSearchReset: { justifyContent: "center", marginTop: 6, minHeight: 44 },
+  editionShelf: { position: "relative" },
   editionManifesto: {
     height: 268,
     justifyContent: "space-between",
@@ -958,27 +937,16 @@ const styles = StyleSheet.create({
     padding: 16,
     width: EDITION_WIDE_WIDTH
   },
-  editionMonogram: { left: -22, pointerEvents: "none", position: "absolute", top: 48 },
-  editionSequence: {
-    fontFamily: "Georgia",
-    fontSize: 58,
-    fontWeight: "700",
-    left: 12,
-    lineHeight: 62,
-    opacity: 0.28,
-    position: "absolute",
-    top: 54
-  },
   editionTile: { justifyContent: "space-between", overflow: "hidden", padding: 10 },
-  editionTilePrimary: { height: 268, width: EDITION_WIDE_WIDTH },
-  editionTileSecondary: { height: 244, width: EDITION_HALF_WIDTH },
-  editionTileWide: { height: 214, width: EDITION_GRID_WIDTH },
+  editionTilePrimary: { height: EDITION_PRIMARY_HEIGHT, width: EDITION_WIDE_WIDTH },
+  editionTileSecondary: { height: EDITION_SECONDARY_HEIGHT, width: EDITION_HALF_WIDTH },
   editionTopLine: {
     borderBottomWidth: 1,
     flexDirection: "row",
     justifyContent: "space-between",
     paddingBottom: 6
   },
+  editionTopMeta: { alignItems: "center", flexDirection: "row", gap: 6 },
   editorialHeading: {
     alignItems: "center",
     flexDirection: "row",
@@ -988,13 +956,6 @@ const styles = StyleSheet.create({
     paddingTop: 54
   },
   editorialHeadingCopy: { gap: 1 },
-  editorialIndex: {
-    alignItems: "center",
-    borderWidth: 1,
-    height: 32,
-    justifyContent: "center",
-    width: 32
-  },
   empty: { gap: 6, marginHorizontal: 20, minHeight: 116, paddingVertical: 32 },
   eyebrow: { letterSpacing: 1.5 },
   headingRule: { flex: 1, height: StyleSheet.hairlineWidth, marginLeft: 4 },
@@ -1016,15 +977,6 @@ const styles = StyleSheet.create({
   },
   generatingTitle: { fontFamily: "Georgia", fontSize: 32, fontWeight: "700", lineHeight: 38 },
   heroList: { paddingHorizontal: 20 },
-  heroMonogram: { left: -44, pointerEvents: "none", position: "absolute", top: 78 },
-  heroSpine: {
-    bottom: 116,
-    left: -53,
-    pointerEvents: "none",
-    position: "absolute",
-    transform: [{ rotate: "-90deg" }],
-    width: 132
-  },
   heroTitle: {
     color: "#FFFFFF",
     fontFamily: "Georgia",
@@ -1040,9 +992,9 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     paddingBottom: 8
   },
+  heroTopMeta: { alignItems: "center", flexDirection: "row", gap: 7 },
   inverseText: { color: "#FFFFFF" },
   inverseMuted: { color: "rgba(255,255,255,0.65)" },
-  issueLabel: { paddingHorizontal: 8, paddingVertical: 5 },
   manifestoLine: { backgroundColor: "rgba(255,255,255,0.22)", height: 1, width: "100%" },
   manifestoLines: { gap: 7 },
   manifestoLineShort: { backgroundColor: "rgba(255,255,255,0.5)", height: 2, width: "48%" },
@@ -1054,49 +1006,6 @@ const styles = StyleSheet.create({
     letterSpacing: -1.1,
     lineHeight: 34
   },
-  masthead: {
-    borderBottomWidth: 1,
-    marginHorizontal: 20,
-    overflow: "hidden",
-    paddingBottom: 22,
-    paddingTop: 12
-  },
-  mastheadBottom: {
-    alignItems: "flex-end",
-    flexDirection: "row",
-    justifyContent: "space-between",
-    paddingTop: 4
-  },
-  mastheadMeta: { flexDirection: "row", justifyContent: "space-between" },
-  mastheadNote: { alignItems: "flex-end", borderLeftWidth: 1, gap: 8, paddingLeft: 12 },
-  mastheadNoteCopy: { lineHeight: 17, textAlign: "right" },
-  mastheadWordmarkRail: {
-    height: 110,
-    justifyContent: "center",
-    marginHorizontal: -20,
-    overflow: "hidden",
-    pointerEvents: "none"
-  },
-  mastheadWordmarks: { alignItems: "center", flexDirection: "row", gap: 12, width: 532 },
-  peopleList: { gap: 12, paddingBottom: 4, paddingHorizontal: 20 },
-  personIndex: {
-    alignItems: "center",
-    height: 28,
-    justifyContent: "center",
-    left: 8,
-    position: "absolute",
-    top: 8,
-    width: 30
-  },
-  personName: { marginTop: 9 },
-  personPhoto: {
-    alignItems: "center",
-    height: 144,
-    justifyContent: "center",
-    overflow: "hidden",
-    width: 144
-  },
-  personTile: { width: 144 },
   previewHeadline: { height: 8, width: "88%" },
   previewMasthead: {
     borderBottomWidth: StyleSheet.hairlineWidth,
@@ -1154,8 +1063,6 @@ const styles = StyleSheet.create({
     right: 8,
     transform: [{ rotate: "-4deg" }]
   },
-  retryButton: { alignSelf: "flex-start", marginHorizontal: 20, paddingVertical: 8 },
-  rowSkeleton: { flexDirection: "row", gap: 12, overflow: "hidden", paddingHorizontal: 20 },
   sectionDisplay: {
     fontFamily: "Georgia",
     fontSize: 31,
@@ -1163,15 +1070,6 @@ const styles = StyleSheet.create({
     letterSpacing: -1,
     lineHeight: 36
   },
-  sloganBlock: { gap: 0 },
-  sloganDisplay: {
-    fontFamily: "Georgia",
-    fontSize: 34,
-    fontWeight: "700",
-    letterSpacing: -1.5,
-    lineHeight: 36
-  },
-  subscribeAction: { minHeight: 36, justifyContent: "center", paddingVertical: 6 },
   templateCard: {
     borderWidth: 1,
     gap: 12,

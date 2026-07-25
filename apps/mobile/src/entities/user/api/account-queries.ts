@@ -1,14 +1,20 @@
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/shared/api/client";
 import type {
   MyUser,
   PayoutProfile,
   RewardSummary,
   TaxProfile,
-  UserProfile
+  UserProfile,
+  UserProfileUpdateRequest
 } from "@/shared/api/generated/shoply";
 
 export const accountOverviewQueryKey = ["account", "overview"] as const;
+export const myProfileQueryKey = ["account", "profile"] as const;
+export const userKeys = {
+  publicProfile: (userId?: string) => ["profile", "public", userId] as const,
+  picks: ["users", "me", "picks"] as const
+};
 export const categoryFilterPreferencesQueryKey = (categoryId?: string | null) =>
   ["account", "category-filter-preferences", categoryId ?? "all"] as const;
 
@@ -37,6 +43,10 @@ export interface AccountCategoryFilterPreferenceInput {
   values: string[];
 }
 
+type UserProfileUpdateInput = Omit<UserProfileUpdateRequest, "profileImageUrl"> & {
+  profileImageUrl?: string | null;
+};
+
 export function useAccountOverview(enabled: boolean) {
   return useQuery({
     queryKey: accountOverviewQueryKey,
@@ -44,6 +54,43 @@ export function useAccountOverview(enabled: boolean) {
     queryFn: fetchAccountOverview,
     retry: 1
   });
+}
+
+export function prefetchAccountOverview(client: QueryClient) {
+  return client.prefetchQuery({
+    queryKey: accountOverviewQueryKey,
+    queryFn: fetchAccountOverview,
+    retry: 1
+  });
+}
+
+export function useMyProfile(enabled: boolean) {
+  return useQuery({
+    queryKey: myProfileQueryKey,
+    enabled,
+    queryFn: () => apiRequest<UserProfile>("/users/me/profile"),
+    retry: 1
+  });
+}
+
+export function usePublicProfile(userId?: string, enabled = true) {
+  return useQuery({
+    queryKey: userKeys.publicProfile(userId),
+    enabled: enabled && Boolean(userId),
+    queryFn: () => apiRequest<UserProfile>(`/profiles/${userId}`, { auth: false }),
+    retry: 1
+  });
+}
+
+export function updateMyProfile(input: UserProfileUpdateInput) {
+  return apiRequest<UserProfile>("/users/me/profile", {
+    method: "PATCH",
+    body: JSON.stringify(input)
+  });
+}
+
+export function pickUser(userId: string) {
+  return apiRequest<void>(`/users/me/picks/${userId}`, { method: "PUT" });
 }
 
 export function useSuspenseAccountOverview() {

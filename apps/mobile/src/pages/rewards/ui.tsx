@@ -1,7 +1,6 @@
 import { ArrowLeft } from "lucide-react-native";
-import { Pressable, StyleSheet } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import { RewardSummaryPanel } from "@/widgets/reward-summary-panel";
 import { goBackOrReplace } from "@/shared/lib/navigation";
@@ -15,33 +14,29 @@ export function RewardsPage() {
   });
 
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="뒤로 가기"
+          hitSlop={10}
+          onPress={() => goBackOrReplace()}
+          style={({ pressed }) => [styles.backButton, { opacity: pressed ? 0.68 : 1 }]}
+        >
+          <ArrowLeft size={22} color={theme.semantic.color.text} />
+        </Pressable>
+      </AdaptiveStickyHeader>
       <Animated.ScrollView
         onScroll={onScroll}
         scrollEventThrottle={16}
         showsVerticalScrollIndicator={false}
-        stickyHeaderIndices={[0]}
       >
-        <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="뒤로 가기"
-            hitSlop={10}
-            onPress={() => goBackOrReplace()}
-            style={({ pressed }) => [styles.backButton, { opacity: pressed ? 0.68 : 1 }]}
-          >
-            <ArrowLeft size={22} color={theme.semantic.color.text} />
-          </Pressable>
-        </AdaptiveStickyHeader>
         <ShoplyText variant="titleLg" style={{ marginHorizontal: 16, marginTop: 10 }}>
           리워드 내역
         </ShoplyText>
         <RewardSummaryPanel />
       </Animated.ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 

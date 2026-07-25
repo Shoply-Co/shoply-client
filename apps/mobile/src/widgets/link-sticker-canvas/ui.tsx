@@ -1,9 +1,10 @@
+import { useEvent, useEventListener } from "expo";
 import { Image } from "expo-image";
 import { VideoView, useVideoPlayer } from "expo-video";
 import { Image as ImageIcon, Link, Move, Play, ShoppingBag } from "lucide-react-native";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { LayoutChangeEvent, StyleSheet, View } from "react-native";
-import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import { Gesture, GestureDetector, type GestureType } from "react-native-gesture-handler";
 import Animated, {
   runOnJS,
   useAnimatedStyle,
@@ -12,8 +13,19 @@ import Animated, {
 } from "react-native-reanimated";
 import Svg, { Circle, G, Path, Polygon, Rect, Text as SvgText } from "react-native-svg";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
-import { getStickerArtworkGeometry } from "@/entities/review";
-import { DraftDirectPurchaseLink } from "@/features/review-create";
+import {
+  artworkLabelMetrics,
+  getStickerArtworkGeometry,
+  isShoplyStickerArtworkVariant,
+  ShoplyStickerArtwork,
+  textStickerBackdropColor
+} from "@/entities/review";
+import {
+  DraftDirectPurchaseLink,
+  reviewVideoClipDurationSeconds,
+  reviewVideoClipStartSeconds
+} from "@/features/review-create";
+import { formatPlaybackTime } from "@/shared/lib/media";
 
 type StickerArtworkVariant = Exclude<
   NonNullable<DraftDirectPurchaseLink["visualVariant"]>,
@@ -32,6 +44,9 @@ interface LinkStickerCanvasProps {
   mediaUri?: string | null;
   mediaType?: "image" | "video";
   mediaMuted?: boolean;
+  mediaDurationMs?: number | null;
+  videoClipStartMs?: number | null;
+  videoMaxDurationSeconds?: number;
   mediaTransform?: MediaCanvasTransform;
   mediaTransformEnabled?: boolean;
   fill?: boolean;
@@ -40,6 +55,10 @@ interface LinkStickerCanvasProps {
   onChangeSticker?: (id: string, patch: Partial<DraftDirectPurchaseLink>) => void;
   onChangeMediaTransform?: (patch: MediaCanvasTransform) => void;
   onSwipeMedia?: (direction: -1 | 1) => void;
+  onVideoDurationChange?: (durationSeconds: number) => void;
+  onVideoDimensionsChange?: (width: number, height: number) => void;
+  onVideoClipStartChange?: (startSeconds: number) => void;
+  onVideoPlaybackStopReady?: (stop: (() => void) | null) => void;
 }
 
 interface CanvasSize {
@@ -113,6 +132,9 @@ export function LinkStickerCanvas({
   mediaUri,
   mediaType = "image",
   mediaMuted = true,
+  mediaDurationMs,
+  videoClipStartMs,
+  videoMaxDurationSeconds,
   mediaTransform,
   mediaTransformEnabled = true,
   fill = false,
@@ -120,7 +142,11 @@ export function LinkStickerCanvas({
   onEditSticker,
   onChangeSticker,
   onChangeMediaTransform,
-  onSwipeMedia
+  onSwipeMedia,
+  onVideoDurationChange,
+  onVideoDimensionsChange,
+  onVideoClipStartChange,
+  onVideoPlaybackStopReady
 }: LinkStickerCanvasProps) {
   const theme = useShoplyTheme();
   const [canvasSize, setCanvasSize] = useState<CanvasSize>({ width: 0, height: 0 });
@@ -292,7 +318,20 @@ export function LinkStickerCanvas({
       {mediaUri ? (
         <GestureDetector gesture={mediaGesture}>
           <Animated.View style={[StyleSheet.absoluteFill, mediaAnimatedStyle]}>
-            <MediaSurface uri={mediaUri} mediaType={mediaType} muted={mediaMuted} />
+            <MediaSurface
+              key={`${mediaType}:${mediaUri}`}
+              uri={mediaUri}
+              mediaType={mediaType}
+              muted={mediaMuted}
+              initialDurationSeconds={Math.max(0, (mediaDurationMs ?? 0) / 1000)}
+              initialClipStartSeconds={Math.max(0, (videoClipStartMs ?? 0) / 1000)}
+              maxDurationSeconds={videoMaxDurationSeconds}
+              blockedMediaGesture={mediaPan}
+              onDurationChange={onVideoDurationChange}
+              onDimensionsChange={onVideoDimensionsChange}
+              onClipStartChange={onVideoClipStartChange}
+              onPlaybackStopReady={onVideoPlaybackStopReady}
+            />
           </Animated.View>
         </GestureDetector>
       ) : (
@@ -303,7 +342,10 @@ export function LinkStickerCanvas({
           </ShoplyText>
         </View>
       )}
-      <View style={[styles.scrim, { backgroundColor: theme.semantic.color.mediaScrim }]} />
+      <View
+        pointerEvents="none"
+        style={[styles.scrim, { backgroundColor: theme.semantic.color.mediaScrim }]}
+      />
       {fill ? null : (
         <View style={[styles.guide, { borderColor: theme.semantic.color.whiteStroke }]} />
       )}
@@ -333,37 +375,352 @@ export function LinkStickerCanvas({
 function MediaSurface({
   uri,
   mediaType,
-  muted
+  muted,
+  initialDurationSeconds,
+  initialClipStartSeconds,
+  maxDurationSeconds,
+  blockedMediaGesture,
+  onDurationChange,
+  onDimensionsChange,
+  onClipStartChange,
+  onPlaybackStopReady
 }: {
   uri: string;
   mediaType: "image" | "video";
   muted: boolean;
+  initialDurationSeconds: number;
+  initialClipStartSeconds: number;
+  maxDurationSeconds?: number;
+  blockedMediaGesture: GestureType;
+  onDurationChange?: (durationSeconds: number) => void;
+  onDimensionsChange?: (width: number, height: number) => void;
+  onClipStartChange?: (startSeconds: number) => void;
+  onPlaybackStopReady?: (stop: (() => void) | null) => void;
 }) {
   if (mediaType === "video") {
-    return <VideoSurface uri={uri} muted={muted} />;
+    return (
+      <VideoSurface
+        uri={uri}
+        muted={muted}
+        initialDurationSeconds={initialDurationSeconds}
+        initialClipStartSeconds={initialClipStartSeconds}
+        maxDurationSeconds={maxDurationSeconds}
+        blockedMediaGesture={blockedMediaGesture}
+        onDurationChange={onDurationChange}
+        onDimensionsChange={onDimensionsChange}
+        onClipStartChange={onClipStartChange}
+        onPlaybackStopReady={onPlaybackStopReady}
+      />
+    );
   }
 
   return <Image source={{ uri }} style={StyleSheet.absoluteFill} contentFit="cover" />;
 }
 
-function VideoSurface({ uri, muted }: { uri: string; muted: boolean }) {
+function VideoSurface({
+  uri,
+  muted,
+  initialDurationSeconds,
+  initialClipStartSeconds,
+  maxDurationSeconds,
+  blockedMediaGesture,
+  onDurationChange,
+  onDimensionsChange,
+  onClipStartChange,
+  onPlaybackStopReady
+}: {
+  uri: string;
+  muted: boolean;
+  initialDurationSeconds: number;
+  initialClipStartSeconds: number;
+  maxDurationSeconds?: number;
+  blockedMediaGesture: GestureType;
+  onDurationChange?: (durationSeconds: number) => void;
+  onDimensionsChange?: (width: number, height: number) => void;
+  onClipStartChange?: (startSeconds: number) => void;
+  onPlaybackStopReady?: (stop: (() => void) | null) => void;
+}) {
+  const [currentTime, setCurrentTime] = useState(initialClipStartSeconds);
+  const [sourceDuration, setSourceDuration] = useState(initialDurationSeconds);
+  const [clipStart, setClipStart] = useState(initialClipStartSeconds);
+  const wasPlayingBeforeSelectionRef = useRef(true);
+  const displayDimensionsRequestedRef = useRef(false);
   const player = useVideoPlayer(uri, (nextPlayer) => {
-    nextPlayer.loop = true;
+    nextPlayer.loop = false;
     nextPlayer.muted = muted;
+    nextPlayer.timeUpdateEventInterval = 0.1;
+    nextPlayer.currentTime = initialClipStartSeconds;
     nextPlayer.play();
+  });
+  const { status } = useEvent(player, "statusChange", { status: player.status });
+  const reportVideoDimensions = useCallback(
+    (width?: number, height?: number) => {
+      const normalizedWidth = Number(width);
+      const normalizedHeight = Number(height);
+      if (
+        !Number.isFinite(normalizedWidth) ||
+        !Number.isFinite(normalizedHeight) ||
+        normalizedWidth <= 0 ||
+        normalizedHeight <= 0
+      ) {
+        return;
+      }
+      onDimensionsChange?.(Math.round(normalizedWidth), Math.round(normalizedHeight));
+    },
+    [onDimensionsChange]
+  );
+  const normalizedClipStart = reviewVideoClipStartSeconds(clipStart, sourceDuration);
+  const clipDuration = Math.min(
+    reviewVideoClipDurationSeconds(sourceDuration, normalizedClipStart),
+    maxDurationSeconds ?? Number.POSITIVE_INFINITY
+  );
+
+  const stopPlayback = useCallback(() => {
+    player.muted = true;
+    player.pause();
+  }, [player]);
+
+  useLayoutEffect(() => {
+    onPlaybackStopReady?.(stopPlayback);
+    return () => {
+      stopPlayback();
+      onPlaybackStopReady?.(null);
+    };
+  }, [onPlaybackStopReady, stopPlayback]);
+
+  useEventListener(player, "timeUpdate", ({ currentTime: nextCurrentTime }) => {
+    const nextSourceDuration = Math.max(0, player.duration);
+    if (nextSourceDuration > 0) {
+      setSourceDuration((current) =>
+        Math.abs(current - nextSourceDuration) < 0.01 ? current : nextSourceDuration
+      );
+    }
+
+    const activeDuration = nextSourceDuration || sourceDuration;
+    const nextClipStart = reviewVideoClipStartSeconds(clipStart, activeDuration);
+    const nextClipDuration = Math.min(
+      reviewVideoClipDurationSeconds(activeDuration, nextClipStart),
+      maxDurationSeconds ?? Number.POSITIVE_INFINITY
+    );
+    const nextClipEnd = nextClipStart + nextClipDuration;
+    if (
+      nextClipDuration > 0 &&
+      (nextCurrentTime < nextClipStart - 0.04 || nextCurrentTime >= nextClipEnd - 0.04)
+    ) {
+      player.currentTime = nextClipStart;
+      setCurrentTime(nextClipStart);
+      player.play();
+      return;
+    }
+
+    setCurrentTime(Math.max(0, nextCurrentTime));
+  });
+
+  useEventListener(player, "playToEnd", () => {
+    player.currentTime = normalizedClipStart;
+    setCurrentTime(normalizedClipStart);
+    player.play();
   });
 
   useEffect(() => {
     player.muted = muted;
   }, [muted, player]);
 
+  useEffect(() => {
+    if (sourceDuration > 0) onDurationChange?.(sourceDuration);
+  }, [onDurationChange, sourceDuration]);
+
+  useEffect(() => {
+    if (status !== "readyToPlay" || displayDimensionsRequestedRef.current) return;
+    displayDimensionsRequestedRef.current = true;
+    let cancelled = false;
+
+    const reportTrackDimensions = () => {
+      reportVideoDimensions(player.videoTrack?.size.width, player.videoTrack?.size.height);
+    };
+
+    void player
+      .generateThumbnailsAsync(0, { maxWidth: 720 })
+      .then(([thumbnail]) => {
+        if (cancelled) return;
+        if (thumbnail) {
+          reportVideoDimensions(thumbnail.width, thumbnail.height);
+        } else {
+          reportTrackDimensions();
+        }
+      })
+      .catch(() => {
+        if (!cancelled) reportTrackDimensions();
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [player, reportVideoDimensions, status]);
+
+  useEffect(() => {
+    const nextStart = reviewVideoClipStartSeconds(initialClipStartSeconds, sourceDuration);
+    if (Math.abs(nextStart - clipStart) < 0.01) return;
+    setClipStart(nextStart);
+    player.currentTime = nextStart;
+    setCurrentTime(nextStart);
+  }, [clipStart, initialClipStartSeconds, player, sourceDuration]);
+
+  const selectClipStart = useCallback(
+    (nextStart: number) => {
+      const normalized = reviewVideoClipStartSeconds(nextStart, sourceDuration);
+      setClipStart(normalized);
+      player.currentTime = normalized;
+      setCurrentTime(normalized);
+      onClipStartChange?.(normalized);
+    },
+    [onClipStartChange, player, sourceDuration]
+  );
+
+  const startSelecting = useCallback(() => {
+    wasPlayingBeforeSelectionRef.current = player.playing;
+    player.pause();
+  }, [player]);
+
+  const finishSelecting = useCallback(() => {
+    if (wasPlayingBeforeSelectionRef.current) player.play();
+  }, [player]);
+
   return (
-    <VideoView
-      player={player}
-      style={StyleSheet.absoluteFill}
-      contentFit="cover"
-      nativeControls={false}
-    />
+    <View style={StyleSheet.absoluteFill}>
+      <VideoView
+        player={player}
+        style={StyleSheet.absoluteFill}
+        contentFit="cover"
+        nativeControls={false}
+      />
+      <EditorVideoClipSelector
+        currentTime={currentTime}
+        sourceDuration={sourceDuration}
+        clipStart={normalizedClipStart}
+        clipDuration={clipDuration}
+        blockedMediaGesture={blockedMediaGesture}
+        onSelectStart={selectClipStart}
+        onSelectionStart={startSelecting}
+        onSelectionEnd={finishSelecting}
+      />
+    </View>
+  );
+}
+
+function EditorVideoClipSelector({
+  currentTime,
+  sourceDuration,
+  clipStart,
+  clipDuration,
+  blockedMediaGesture,
+  onSelectStart,
+  onSelectionStart,
+  onSelectionEnd
+}: {
+  currentTime: number;
+  sourceDuration: number;
+  clipStart: number;
+  clipDuration: number;
+  blockedMediaGesture: GestureType;
+  onSelectStart: (startSeconds: number) => void;
+  onSelectionStart: () => void;
+  onSelectionEnd: () => void;
+}) {
+  const theme = useShoplyTheme();
+  const [trackWidth, setTrackWidth] = useState(0);
+  const maxClipStart = Math.max(0, sourceDuration - clipDuration);
+  const clipEnd = Math.min(sourceDuration, clipStart + clipDuration);
+  const selectionLeft = sourceDuration > 0 ? clamp(clipStart / sourceDuration, 0, 1) : 0;
+  const selectionWidth = sourceDuration > 0 ? clamp(clipDuration / sourceDuration, 0, 1) : 1;
+  const playhead = sourceDuration > 0 ? clamp(currentTime / sourceDuration, 0, 1) : 0;
+  const selectFromX = useCallback(
+    (locationX: number) => {
+      if (trackWidth <= 0) return;
+      const touchedTime = clamp(locationX / trackWidth, 0, 1) * sourceDuration;
+      onSelectStart(clamp(touchedTime - clipDuration / 2, 0, maxClipStart));
+    },
+    [clipDuration, maxClipStart, onSelectStart, sourceDuration, trackWidth]
+  );
+  const selectionGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .minDistance(0)
+        .blocksExternalGesture(blockedMediaGesture)
+        .runOnJS(true)
+        .onStart((event) => {
+          onSelectionStart();
+          selectFromX(event.x);
+        })
+        .onUpdate((event) => {
+          selectFromX(event.x);
+        })
+        .onFinalize(() => {
+          onSelectionEnd();
+        }),
+    [blockedMediaGesture, onSelectionEnd, onSelectionStart, selectFromX]
+  );
+
+  return (
+    <View pointerEvents="box-none" style={styles.videoSeekOverlay}>
+      <View style={styles.videoSeekMeta}>
+        <ShoplyText variant="caption" style={styles.videoSeekLabel}>
+          {formatPlaybackTime(clipStart)}–{formatPlaybackTime(clipEnd)} 선택
+        </ShoplyText>
+        <ShoplyText variant="caption" style={styles.videoSeekLabel}>
+          원본 {formatPlaybackTime(sourceDuration)} · {Math.round(clipDuration)}초 저장
+        </ShoplyText>
+      </View>
+      <GestureDetector gesture={selectionGesture}>
+        <View
+          accessible
+          accessibilityRole="adjustable"
+          accessibilityLabel="등록할 영상 구간"
+          accessibilityValue={{
+            min: 0,
+            max: Math.max(0, Math.round(maxClipStart)),
+            now: Math.max(0, Math.round(clipStart)),
+            text: `${formatPlaybackTime(clipStart)}부터 ${formatPlaybackTime(clipEnd)}까지`
+          }}
+          accessibilityActions={[
+            { name: "decrement", label: "선택 구간 5초 앞당기기" },
+            { name: "increment", label: "선택 구간 5초 늦추기" }
+          ]}
+          onAccessibilityAction={(event) => {
+            if (sourceDuration <= 0) return;
+            const offset = event.nativeEvent.actionName === "increment" ? 5 : -5;
+            onSelectStart(clipStart + offset);
+          }}
+          onLayout={(event) => {
+            const nextWidth = event.nativeEvent.layout.width;
+            setTrackWidth((current) => (current === nextWidth ? current : nextWidth));
+          }}
+          style={styles.videoSeekTouchTarget}
+        >
+          <View style={styles.videoSeekTrack}>
+            <View
+              style={[
+                styles.videoClipSelection,
+                {
+                  backgroundColor: theme.semantic.color.primary,
+                  left: `${selectionLeft * 100}%`,
+                  width: `${selectionWidth * 100}%`
+                }
+              ]}
+            />
+            <View
+              style={[
+                styles.videoPlayhead,
+                {
+                  backgroundColor: "#FFFFFF",
+                  left: `${playhead * 100}%`
+                }
+              ]}
+            />
+          </View>
+        </View>
+      </GestureDetector>
+    </View>
   );
 }
 
@@ -417,7 +774,7 @@ function DraggableSticker({
       : isButtonSticker
         ? theme.semantic.color.primary
         : isTextSticker
-          ? "transparent"
+          ? textStickerBackdropColor(textStickerColor)
           : theme.component.sticker.buttonBackground;
   const stickerBorderColor = (() => {
     if (isTextSticker) return "transparent";
@@ -438,30 +795,20 @@ function DraggableSticker({
         : isAsset
           ? ShoppingBag
           : Link;
-  const minimumSize = stickerMinimumSize(sticker);
   const stickerWidth = isHotspot
     ? 42
-    : isEmoji
-      ? Math.max(minimumSize.width, canvasSize.width * sticker.widthRatio)
-      : isTextSticker
-        ? Math.max(minimumSize.width, canvasSize.width * sticker.widthRatio)
-        : Math.max(minimumSize.width, canvasSize.width * sticker.widthRatio);
+    : Math.max(1, canvasSize.width * sticker.widthRatio);
   const stickerHeight = isHotspot
     ? 42
-    : isEmoji
-      ? Math.max(minimumSize.height, canvasSize.height * sticker.heightRatio)
-      : isTextSticker
-        ? Math.max(minimumSize.height, canvasSize.height * sticker.heightRatio)
-        : Math.max(minimumSize.height, canvasSize.height * sticker.heightRatio);
+    : Math.max(1, canvasSize.height * sticker.heightRatio);
   const resizeCornerHitSize = Math.min(
     24,
     Math.max(14, Math.min(stickerWidth, stickerHeight) * 0.28)
   );
   const textFontSize = stickerTextFontSize(stickerHeight, sticker.textScale, sticker.fontSizePx);
   const emojiFontSize = Math.max(28, Math.min(stickerWidth, stickerHeight) * 0.82);
-  const minWidthRatio = canvasSize.width > 0 ? ratio(minimumSize.width, canvasSize.width) : 0.1;
-  const minHeightRatio =
-    canvasSize.height > 0 ? ratio(minimumSize.height, canvasSize.height) : 0.05;
+  const minWidthRatio = 0.04;
+  const minHeightRatio = 0.04;
   const maxWidthRatio = isButtonSticker || isTextSticker ? 0.9 : 0.72;
   const maxHeightRatio = isTextSticker ? 0.34 : isButtonSticker ? 0.18 : 0.36;
   const resizeBounds = stickerResizeBounds(sticker, {
@@ -747,6 +1094,10 @@ function DraggableSticker({
 }
 
 function StickerArtwork({ variant, label }: { variant: StickerArtworkVariant; label: string }) {
+  if (isShoplyStickerArtworkVariant(variant)) {
+    return <ShoplyStickerArtwork variant={variant} label={label} />;
+  }
+
   const geometry = getStickerArtworkGeometry(variant);
   const textColor = variant === "chrome" ? "#080B12" : "#FFFFFF";
   const labelBackground =
@@ -899,80 +1250,8 @@ function SvgArtworkLabel({
   );
 }
 
-function artworkLabelMetrics(label: string, baseFontSize: number, maxWidth: number) {
-  const rawText = label.trim() || "LINK";
-  const minWidth = 34;
-  const horizontalPadding = 16;
-  const minFontSize = 9;
-  const text = fitArtworkLabel(rawText, (maxWidth - horizontalPadding) / minFontSize);
-  const units = Math.max(1, textWidthUnits(text));
-  const maxTextWidth = maxWidth - horizontalPadding;
-  const fontSize = Math.max(minFontSize, Math.min(baseFontSize, maxTextWidth / units));
-  const width = Math.min(maxWidth, Math.max(minWidth, units * fontSize + horizontalPadding));
-
-  return { text, width, fontSize };
-}
-
-function fitArtworkLabel(text: string, maxUnits: number) {
-  if (textWidthUnits(text) <= maxUnits) return text;
-
-  const suffix = "...";
-  let next = "";
-  for (const character of Array.from(text)) {
-    if (textWidthUnits(`${next}${character}${suffix}`) > maxUnits) break;
-    next += character;
-  }
-
-  return next ? `${next}${suffix}` : suffix;
-}
-
-function textWidthUnits(text: string) {
-  return Array.from(text).reduce((total, character) => {
-    if (character === " ") return total + 0.42;
-    return total + (character.charCodeAt(0) > 127 ? 0.98 : 0.62);
-  }, 0);
-}
-
-function stickerMinimumSize(sticker: DraftDirectPurchaseLink) {
-  if (sticker.stickerType === "hotspot_dot") return { width: 44, height: 44 };
-  if (sticker.assetUri) return { width: 56, height: 56 };
-  if (sticker.visualVariant === "emoji" || sticker.emoji) return { width: 44, height: 44 };
-  if (sticker.stickerType === "text") {
-    const fontSize = stickerTextFontSize(34, sticker.textScale, sticker.fontSizePx);
-    return {
-      width: Math.min(280, Math.max(64, textStickerLabelWidth(sticker.label, fontSize) + 26)),
-      height: Math.max(34, fontSize * 1.18 + 10)
-    };
-  }
-  if (sticker.visualVariant === "cart") return { width: 56, height: 56 };
-  if (sticker.visualVariant && sticker.visualVariant !== "pill") {
-    return { width: 76, height: 52 };
-  }
-  if (sticker.stickerType === "button") {
-    return { width: Math.min(160, Math.max(74, labelWidth(sticker.label, 12, 44))), height: 38 };
-  }
-  if (sticker.stickerType === "uploaded_image" || sticker.stickerType === "uploaded_video") {
-    return { width: 56, height: 56 };
-  }
-  if (sticker.stickerType === "asset_cutout") return { width: 60, height: 40 };
-  return { width: 56, height: 34 };
-}
-
 function stickerTextFontSize(stickerHeight: number, textScale = 1, fontSizePx?: number) {
   return Math.max(18, Math.min(72, fontSizePx ?? stickerHeight * 0.58 * textScale));
-}
-
-function labelWidth(label: string, unitWidth: number, extraWidth: number) {
-  return Array.from(label.trim()).reduce((total, character) => {
-    return total + (character === " " ? unitWidth * 0.45 : unitWidth);
-  }, extraWidth);
-}
-
-function textStickerLabelWidth(label: string, fontSizePx: number) {
-  return Array.from(label.trim() || "Aa").reduce((total, character) => {
-    if (character === " ") return total + fontSizePx * 0.36;
-    return total + fontSizePx * (character.charCodeAt(0) > 127 ? 0.92 : 0.58);
-  }, 0);
 }
 
 function stickerResizeBounds(
@@ -1161,13 +1440,13 @@ const styles = StyleSheet.create({
     borderWidth: 0
   },
   textSticker: {
-    borderRadius: 8,
+    borderRadius: 10,
     borderWidth: 0,
     overflow: "visible",
     paddingHorizontal: 0
   },
   textStickerContent: {
-    paddingHorizontal: 8
+    paddingHorizontal: 10
   },
   textStickerLabel: {
     fontWeight: "800",
@@ -1230,6 +1509,50 @@ const styles = StyleSheet.create({
     position: "absolute",
     right: 0,
     width: 30
+  },
+  videoSeekOverlay: {
+    bottom: 10,
+    left: 12,
+    position: "absolute",
+    right: 12,
+    zIndex: 8
+  },
+  videoSeekMeta: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginBottom: 1
+  },
+  videoSeekLabel: {
+    color: "#FFFFFF",
+    fontVariant: ["tabular-nums"],
+    textShadowColor: "rgba(0, 0, 0, 0.65)",
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2
+  },
+  videoSeekTouchTarget: {
+    height: 30,
+    justifyContent: "center"
+  },
+  videoSeekTrack: {
+    backgroundColor: "rgba(255, 255, 255, 0.4)",
+    borderRadius: 4,
+    height: 8,
+    overflow: "hidden",
+    position: "relative"
+  },
+  videoClipSelection: {
+    borderRadius: 4,
+    bottom: 0,
+    position: "absolute",
+    top: 0
+  },
+  videoPlayhead: {
+    bottom: 0,
+    marginLeft: -1,
+    position: "absolute",
+    top: 0,
+    width: 2
   },
   hint: {
     alignItems: "center",

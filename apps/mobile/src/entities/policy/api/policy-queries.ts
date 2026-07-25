@@ -8,6 +8,10 @@ const optionalScopes = new Set<PolicyScope>([
   "external_marketing_optional"
 ]);
 
+export const policyKeys = {
+  consentState: ["policy", "consent-state"] as const
+};
+
 export const policyScopeLabel: Record<PolicyScope, string> = {
   terms: "서비스 이용약관",
   privacy_required: "개인정보 수집 및 이용",
@@ -30,7 +34,7 @@ export interface PolicyConsentState {
 
 export function usePolicyConsentState(enabled: boolean) {
   return useQuery({
-    queryKey: ["policy", "consent-state"],
+    queryKey: policyKeys.consentState,
     enabled,
     queryFn: fetchPolicyConsentState,
     retry: 1
@@ -68,11 +72,11 @@ export function isPolicyRequired(policy: PolicyVersion) {
   return !optionalScopes.has(policy.policyType);
 }
 
-export function getMissingRequiredPolicies(policies: PolicyVersion[], consents: UserConsent[]) {
+function getMissingRequiredPolicies(policies: PolicyVersion[], consents: UserConsent[]) {
   return policies.filter(isPolicyRequired).filter((policy) => !isPolicyConsented(policy, consents));
 }
 
-export function isPolicyConsented(policy: PolicyVersion, consents: UserConsent[]) {
+function isPolicyConsented(policy: PolicyVersion, consents: UserConsent[]) {
   const current = getCurrentConsent(policy, consents);
   return Boolean(current?.consented && !current.withdrawnAt);
 }

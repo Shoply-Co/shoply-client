@@ -2,7 +2,6 @@ import { useQuery } from "@tanstack/react-query";
 import { apiRequest } from "@/shared/api/client";
 import { listPublicProfileMagazines } from "@/shared/api/generated/shoply";
 import type {
-  MagazineGenerationJob,
   MagazineCustomSource,
   MagazineIssue,
   MagazineSummary
@@ -43,24 +42,6 @@ export function usePublicProfileMagazines(userId?: string, enabled = true) {
   });
 }
 
-export function useSubscribedMagazines() {
-  return useQuery({
-    queryKey: magazineKeys.subscriptions(),
-    queryFn: () => apiRequest<MagazineSummary[]>("/magazines/subscriptions?limit=5"),
-    staleTime: 2 * 60 * 1000,
-    retry: 1
-  });
-}
-
-export function useDiscoverMagazines() {
-  return useQuery({
-    queryKey: magazineKeys.discover(),
-    queryFn: () => apiRequest<MagazineSummary[]>("/magazines/discover?limit=5"),
-    staleTime: 2 * 60 * 1000,
-    retry: 1
-  });
-}
-
 export function useMagazineIssue(issueId?: string) {
   return useQuery({
     queryKey: magazineKeys.issue(issueId ?? "missing"),
@@ -71,22 +52,6 @@ export function useMagazineIssue(issueId?: string) {
     enabled: Boolean(issueId),
     refetchInterval: (query) =>
       isMagazineGeneratingStatus(query.state.data?.status) ? 1500 : false,
-    retry: 1
-  });
-}
-
-export function useMagazineGenerationJob(jobId?: string | null) {
-  return useQuery({
-    queryKey: magazineKeys.job(jobId ?? "missing"),
-    queryFn: () => {
-      if (!jobId) throw new Error("jobId is required");
-      return apiRequest<MagazineGenerationJob>(`/magazine-generation-jobs/${jobId}`);
-    },
-    enabled: Boolean(jobId),
-    refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      return status && ["ready", "partial", "failed"].includes(status) ? false : 1500;
-    },
     retry: 1
   });
 }

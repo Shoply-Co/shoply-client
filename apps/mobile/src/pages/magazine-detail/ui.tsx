@@ -1,7 +1,19 @@
-import { router, useLocalSearchParams } from "expo-router";
+import { router, Stack, useLocalSearchParams } from "expo-router";
 import { Image } from "expo-image";
-import { ArrowLeft, BookmarkPlus, Check, Edit3, Send, Trash2, X } from "lucide-react-native";
-import { useEffect, useState } from "react";
+import {
+  ArrowLeft,
+  BookmarkPlus,
+  Check,
+  Edit3,
+  Eye,
+  EyeOff,
+  MoreHorizontal,
+  Plus,
+  Send,
+  Trash2,
+  X
+} from "lucide-react-native";
+import { type ReactNode, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -25,37 +37,59 @@ import {
   isMagazineGeneratingStatus,
   type MagazineEditorialBlock,
   type MagazineIssue,
-  type MagazineLayout
+  type MagazineLayout,
+  type MagazineSection
 } from "@/entities/magazine";
 import {
+  useAddMagazineSection,
   useDeleteMagazine,
   useFillMagazineSlot,
   usePublishMagazine,
   useRegenerateMagazineBlock,
   useUpdateMagazine,
-  useUpdateMagazineBlock
+  useUpdateMagazineBlock,
+  useUpdateMagazineSection
 } from "@/features/magazine-edit";
 import { useMagazineSubscription } from "@/features/magazine-subscribe";
+import { useMagazineVisibility } from "@/features/magazine-visibility";
 import { userFacingErrorMessage } from "@/shared/api/errors";
 import type { UpdateMagazineRequest } from "@/shared/api/generated/shoply";
+import { displayNickname } from "@/shared/lib/identity";
 import { goBackOrReplace } from "@/shared/lib/navigation";
-import { ShoplySMonogram, ShoplyWordmark } from "@/shared/ui/brand";
+import { ShoplyWordmark } from "@/shared/ui/brand";
 import { MagazineIssueViewer } from "@/widgets/magazine-issue-viewer";
 
 const MAGAZINE_EDITORIAL_TEXT_LIMITS = {
-  atelier: { caption: 44, body: 72, editorLetter: 180 },
-  zine: { caption: 28, body: 44, editorLetter: 120 },
-  edit: { caption: 32, body: 56, editorLetter: 150 }
-} as const satisfies Record<
-  MagazineLayout,
-  {
-    caption: number;
-    body: number;
-    editorLetter: number;
+  weekly: {
+    atelier: { caption: 44, body: 88, editorLetter: 200 },
+    zine: { caption: 28, body: 56, editorLetter: 140 },
+    edit: { caption: 32, body: 68, editorLetter: 170 }
+  },
+  monthly: {
+    atelier: { caption: 48, body: 180, editorLetter: 380 },
+    zine: { caption: 36, body: 110, editorLetter: 260 },
+    edit: { caption: 40, body: 140, editorLetter: 320 }
   }
+} as const satisfies Record<
+  MagazineIssue["cadence"],
+  Record<
+    MagazineLayout,
+    {
+      caption: number;
+      body: number;
+      editorLetter: number;
+    }
+  >
 >;
 
 const MIN_LAYOUT_TRANSITION_MS = 900;
+const MAGAZINE_ITEM_LIMIT = 20;
+const MAGAZINE_SECTION_LIMIT = 7;
+const MAGAZINE_SECTION_SLOT_COUNTS: Record<MagazineLayout, number> = {
+  atelier: 5,
+  zine: 6,
+  edit: 6
+};
 
 function editorialBlockLimit(issue: MagazineIssue, block: MagazineEditorialBlock | null) {
   const sectionLayout = block
@@ -65,7 +99,8 @@ function editorialBlockLimit(issue: MagazineIssue, block: MagazineEditorialBlock
         )
       )?.layoutOverride
     : null;
-  const limits = MAGAZINE_EDITORIAL_TEXT_LIMITS[sectionLayout ?? issue.baseLayout];
+  const limits =
+    MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.cadence][sectionLayout ?? issue.baseLayout];
   return block?.blockType === "caption" ? limits.caption : limits.body;
 }
 
@@ -75,12 +110,14 @@ export function MagazineDetailPage() {
   const query = useMagazineIssue(issueId);
   const subscription = useMagazineSubscription();
   const deleteMagazine = useDeleteMagazine();
+  const visibility = useMagazineVisibility();
+  const [actionsOpen, setActionsOpen] = useState(false);
 
   if (query.isPending) {
     return (
       <SafeAreaView style={[styles.state, { backgroundColor: theme.semantic.color.background }]}>
         <ActivityIndicator color={theme.semantic.color.primary} />
-        <ShoplyText color="textMuted">잡지의 페이지를 펼치고 있어요.</ShoplyText>
+        <ShoplyText color="textMuted">매거진의 페이지를 펼치고 있어요.</ShoplyText>
       </SafeAreaView>
     );
   }
@@ -88,9 +125,9 @@ export function MagazineDetailPage() {
   if (!query.data || query.isError) {
     return (
       <SafeAreaView style={[styles.state, { backgroundColor: theme.semantic.color.background }]}>
-        <ShoplyText variant="titleMd">잡지를 열지 못했어요</ShoplyText>
+        <ShoplyText variant="titleMd">매거진을 열지 못했어요</ShoplyText>
         <ShoplyText color="textMuted" align="center">
-          {userFacingErrorMessage(query.error, "비공개이거나 삭제된 잡지일 수 있어요.")}
+          {userFacingErrorMessage(query.error, "나만 보기 상태이거나 삭제된 매거진일 수 있어요.")}
         </ShoplyText>
         <Button label="돌아가기" onPress={() => goBackOrReplace("/(tabs)/shoply")} />
       </SafeAreaView>
@@ -108,16 +145,210 @@ export function MagazineDetailPage() {
         <ShoplyText color="textMuted" align="center">
           다음 앱 방문 때 다시 생성을 시도합니다. 잠시 후 앱을 다시 열어주세요.
         </ShoplyText>
-        <Button label="잡지 목록으로" onPress={() => goBackOrReplace("/(tabs)/shoply")} />
+        <Button label="매거진 목록으로" onPress={() => goBackOrReplace("/(tabs)/shoply")} />
       </SafeAreaView>
     );
   }
 
+  const editIssue =
+    issue.isOwner && issue.issueType === "custom"
+      ? () =>
+          router.push({
+            pathname: "/magazine/[issueId]/edit",
+            params: { issueId: issue.id }
+          })
+      : undefined;
+  const deleteIssue =
+    issue.isOwner && issue.issueType === "custom"
+      ? () => {
+          Alert.alert("이 에디션을 삭제할까요?", "삭제한 에디션은 다시 복구할 수 없어요.", [
+            { text: "취소", style: "cancel" },
+            {
+              text: "삭제",
+              style: "destructive",
+              onPress: async () => {
+                try {
+                  await deleteMagazine.mutateAsync(issue.id);
+                  goBackOrReplace("/(tabs)/shoply");
+                } catch (error) {
+                  Alert.alert(
+                    "에디션을 삭제하지 못했어요",
+                    userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
+                  );
+                }
+              }
+            }
+          ]);
+        }
+      : undefined;
+  const changeVisibility = () => {
+    const nextVisibility = issue.visibility === "private" ? "public" : "private";
+    const actionLabel = nextVisibility === "private" ? "나만 보기" : "프로필에 보이기";
+    Alert.alert(
+      nextVisibility === "private" ? "이 매거진을 나만 볼까요?" : "프로필에 보이게 할까요?",
+      nextVisibility === "private"
+        ? "프로필과 다른 사용자의 매거진 목록에서 바로 숨겨집니다."
+        : "완성된 매거진은 프로필에서 다른 사용자도 볼 수 있습니다.",
+      [
+        { text: "취소", style: "cancel" },
+        {
+          text: actionLabel,
+          onPress: async () => {
+            try {
+              await visibility.mutateAsync({ issueId: issue.id, visibility: nextVisibility });
+            } catch (error) {
+              Alert.alert(
+                "보기 설정을 바꾸지 못했어요",
+                userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
+              );
+            }
+          }
+        }
+      ]
+    );
+  };
+
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <Stack.Screen
+        options={{
+          headerShown: true,
+          headerBackVisible: false,
+          headerShadowVisible: true,
+          headerStyle: { backgroundColor: theme.semantic.color.background },
+          headerTintColor: theme.semantic.color.text,
+          title: issue.issueLabel,
+          headerLeft: () => (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="쇼플리 매거진 목록으로 돌아가기"
+              hitSlop={10}
+              onPress={() => goBackOrReplace("/(tabs)/shoply")}
+              style={({ pressed }) => [styles.nativeHeaderBack, { opacity: pressed ? 0.68 : 1 }]}
+            >
+              <ArrowLeft size={22} color={theme.semantic.color.text} />
+            </Pressable>
+          ),
+          headerRight: () => (
+            <View style={styles.nativeHeaderActions}>
+              {issue.isOwner ? (
+                <Button
+                  accessibilityLabel={`${issue.issueLabel} 관리 메뉴 열기`}
+                  icon={<MoreHorizontal size={22} color={theme.semantic.color.text} />}
+                  onPress={() => setActionsOpen(true)}
+                  size="icon"
+                  style={styles.nativeHeaderAction}
+                  variant="tertiary"
+                />
+              ) : null}
+              {!issue.isOwner && issue.issueType === "custom" ? (
+                <Button
+                  disabled={subscription.isPending}
+                  icon={
+                    issue.isSubscribed ? (
+                      <Check size={16} color={theme.semantic.color.primary} />
+                    ) : (
+                      <BookmarkPlus size={16} color={theme.semantic.color.primary} />
+                    )
+                  }
+                  label={issue.isSubscribed ? "픽함" : "픽하기"}
+                  onPress={() =>
+                    subscription.mutate({
+                      seriesId: issue.owner.userId,
+                      subscribed: issue.isSubscribed
+                    })
+                  }
+                  size="sm"
+                  style={styles.nativeHeaderAction}
+                  variant="text"
+                />
+              ) : null}
+            </View>
+          )
+        }}
+      />
+      {issue.isOwner ? (
+        <KeyboardAwareBottomSheet
+          visible={actionsOpen}
+          onClose={() => setActionsOpen(false)}
+          accessibilityLabel="매거진 관리 메뉴 닫기"
+          contentStyle={[
+            styles.issueActionsSheet,
+            {
+              backgroundColor: theme.semantic.color.surface,
+              borderColor: theme.semantic.color.border
+            },
+            theme.semantic.shadow.overlay
+          ]}
+        >
+          <View style={styles.issueActionsHeader}>
+            <View style={styles.issueActionsHeadingCopy}>
+              <ShoplyText variant="titleMd">
+                {issue.issueType === "custom"
+                  ? "에디션 관리"
+                  : issue.cadence === "weekly"
+                    ? "주간 매거진 관리"
+                    : "월간 매거진 관리"}
+              </ShoplyText>
+              <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
+                {issue.issueLabel}
+              </ShoplyText>
+            </View>
+            <Button
+              accessibilityLabel="매거진 관리 메뉴 닫기"
+              icon={<X size={18} color={theme.semantic.color.text} />}
+              onPress={() => setActionsOpen(false)}
+              size="icon"
+              variant="tertiary"
+            />
+          </View>
+
+          {editIssue ? (
+            <MagazineActionRow
+              icon={<Edit3 size={20} color={theme.semantic.color.primary} />}
+              label="편집"
+              description="표지, 문장과 리뷰 구성을 수정해요."
+              onPress={() => {
+                setActionsOpen(false);
+                editIssue();
+              }}
+            />
+          ) : null}
+          <MagazineActionRow
+            icon={
+              issue.visibility === "private" ? (
+                <Eye size={20} color={theme.semantic.color.primary} />
+              ) : (
+                <EyeOff size={20} color={theme.semantic.color.primary} />
+              )
+            }
+            label={issue.visibility === "private" ? "프로필에 보이기" : "나만 보기"}
+            description={
+              issue.visibility === "private"
+                ? "내 프로필에서 다른 사람도 볼 수 있게 해요."
+                : "프로필과 다른 사용자의 목록에서 숨겨요."
+            }
+            disabled={visibility.isPending}
+            onPress={() => {
+              setActionsOpen(false);
+              changeVisibility();
+            }}
+          />
+          {deleteIssue ? (
+            <MagazineActionRow
+              icon={<Trash2 size={20} color={theme.semantic.color.danger} />}
+              label="삭제"
+              description="이 에디션을 영구적으로 삭제해요."
+              danger
+              disabled={deleteMagazine.isPending}
+              onPress={() => {
+                setActionsOpen(false);
+                deleteIssue();
+              }}
+            />
+          ) : null}
+        </KeyboardAwareBottomSheet>
+      ) : null}
       <MagazineIssueViewer
         issue={issue}
         onOpenReview={(reviewId) =>
@@ -126,58 +357,67 @@ export function MagazineDetailPage() {
             params: { issueId: issue.id, reviewId }
           })
         }
-        header={
-          <MagazineHeader
-            issue={issue}
-            subscribing={subscription.isPending}
-            deleting={deleteMagazine.isPending}
-            onEdit={
-              issue.isOwner && issue.issueType === "custom"
-                ? () =>
-                    router.push({
-                      pathname: "/magazine/[issueId]/edit",
-                      params: { issueId: issue.id }
-                    })
-                : undefined
-            }
-            onSubscribe={() =>
-              subscription.mutate({
-                seriesId: issue.owner.userId,
-                subscribed: issue.isSubscribed
-              })
-            }
-            onDelete={
-              issue.isOwner && issue.issueType === "custom"
-                ? () => {
-                    Alert.alert(
-                      "이 에디션을 삭제할까요?",
-                      "삭제한 에디션은 다시 복구할 수 없어요.",
-                      [
-                        { text: "취소", style: "cancel" },
-                        {
-                          text: "삭제",
-                          style: "destructive",
-                          onPress: async () => {
-                            try {
-                              await deleteMagazine.mutateAsync(issue.id);
-                              goBackOrReplace("/(tabs)/shoply");
-                            } catch (error) {
-                              Alert.alert(
-                                "에디션을 삭제하지 못했어요",
-                                userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
-                              );
-                            }
-                          }
-                        }
-                      ]
-                    );
-                  }
-                : undefined
-            }
-          />
-        }
       />
-    </SafeAreaView>
+    </View>
+  );
+}
+
+function MagazineActionRow({
+  icon,
+  label,
+  description,
+  danger = false,
+  disabled = false,
+  onPress
+}: {
+  icon: ReactNode;
+  label: string;
+  description: string;
+  danger?: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const theme = useShoplyTheme();
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.issueActionRow,
+        {
+          backgroundColor: pressed
+            ? theme.semantic.color.surfaceMuted
+            : theme.semantic.color.surface,
+          borderColor: theme.semantic.color.border,
+          opacity: disabled ? 0.48 : 1
+        }
+      ]}
+    >
+      <View
+        style={[
+          styles.issueActionIcon,
+          {
+            backgroundColor: danger
+              ? theme.semantic.color.surfaceMuted
+              : theme.semantic.color.primarySoft
+          }
+        ]}
+      >
+        {icon}
+      </View>
+      <View style={styles.issueActionCopy}>
+        <ShoplyText variant="labelLg" color={danger ? "danger" : "text"}>
+          {label}
+        </ShoplyText>
+        <ShoplyText variant="caption" color="textMuted">
+          {description}
+        </ShoplyText>
+      </View>
+    </Pressable>
   );
 }
 
@@ -187,13 +427,17 @@ export function MagazineEditPage() {
   const query = useMagazineIssue(issueId);
   const updateMagazine = useUpdateMagazine();
   const updateBlock = useUpdateMagazineBlock();
+  const addSection = useAddMagazineSection();
+  const updateSection = useUpdateMagazineSection();
   const regenerateBlock = useRegenerateMagazineBlock();
   const fillSlot = useFillMagazineSlot();
   const publish = usePublishMagazine();
   const [editingBlock, setEditingBlock] = useState<MagazineEditorialBlock | null>(null);
+  const [editingSection, setEditingSection] = useState<MagazineSection | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [sourceSlotId, setSourceSlotId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
+  const [sectionTitle, setSectionTitle] = useState("");
   const [layoutTransitioning, setLayoutTransitioning] = useState(false);
   const sourceQuery = useCustomMagazineSources(sourcesOpen);
 
@@ -202,11 +446,16 @@ export function MagazineEditPage() {
     setDraftText(editingBlock.text);
   }, [editingBlock]);
 
+  useEffect(() => {
+    if (!editingSection) return;
+    setSectionTitle(editingSection.title);
+  }, [editingSection]);
+
   if (query.isPending) {
     return (
       <SafeAreaView style={[styles.state, { backgroundColor: theme.semantic.color.background }]}>
         <ActivityIndicator color={theme.semantic.color.primary} />
-        <ShoplyText color="textMuted">잡지의 페이지를 펼치고 있어요.</ShoplyText>
+        <ShoplyText color="textMuted">매거진의 페이지를 펼치고 있어요.</ShoplyText>
       </SafeAreaView>
     );
   }
@@ -214,9 +463,9 @@ export function MagazineEditPage() {
   if (!query.data || query.isError) {
     return (
       <SafeAreaView style={[styles.state, { backgroundColor: theme.semantic.color.background }]}>
-        <ShoplyText variant="titleMd">잡지를 열지 못했어요</ShoplyText>
+        <ShoplyText variant="titleMd">매거진을 열지 못했어요</ShoplyText>
         <ShoplyText color="textMuted" align="center">
-          {userFacingErrorMessage(query.error, "비공개이거나 삭제된 잡지일 수 있어요.")}
+          {userFacingErrorMessage(query.error, "나만 보기 상태이거나 삭제된 매거진일 수 있어요.")}
         </ShoplyText>
         <Button label="돌아가기" onPress={() => goBackOrReplace("/(tabs)/shoply")} />
       </SafeAreaView>
@@ -227,12 +476,12 @@ export function MagazineEditPage() {
   if (!issue.isOwner || issue.issueType !== "custom") {
     return (
       <SafeAreaView style={[styles.state, { backgroundColor: theme.semantic.color.background }]}>
-        <ShoplyText variant="titleMd">편집할 수 없는 잡지예요</ShoplyText>
+        <ShoplyText variant="titleMd">편집할 수 없는 매거진이에요</ShoplyText>
         <ShoplyText color="textMuted" align="center">
           에디션은 소유자만 별도 편집실에서 수정할 수 있어요.
         </ShoplyText>
         <Button
-          label="잡지로 돌아가기"
+          label="매거진으로 돌아가기"
           onPress={() =>
             goBackOrReplace({
               pathname: "/magazine/[issueId]",
@@ -253,7 +502,7 @@ export function MagazineEditPage() {
         <ShoplyText color="textMuted" align="center">
           다음 앱 방문 때 다시 생성을 시도합니다. 잠시 후 앱을 다시 열어주세요.
         </ShoplyText>
-        <Button label="잡지 목록으로" onPress={() => goBackOrReplace("/(tabs)/shoply")} />
+        <Button label="매거진 목록으로" onPress={() => goBackOrReplace("/(tabs)/shoply")} />
       </SafeAreaView>
     );
   }
@@ -263,15 +512,13 @@ export function MagazineEditPage() {
       .findIndex((item) => item.id === sourceSlotId) + 1;
   const editingBlockMaxLength = editorialBlockLimit(issue, editingBlock);
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
       <MagazineIssueViewer
         issue={issue}
         editing
         regeneratingBlockId={regenerateBlock.variables?.blockId ?? null}
         onEditBlock={setEditingBlock}
+        onEditSection={setEditingSection}
         onRegenerateBlock={(block) =>
           regenerateBlock.mutate({ issueId: issue.id, blockId: block.id })
         }
@@ -283,7 +530,23 @@ export function MagazineEditPage() {
         footer={
           <MagazineEditorPanel
             issue={issue}
-            busy={updateMagazine.isPending || publish.isPending || layoutTransitioning}
+            busy={
+              updateMagazine.isPending ||
+              addSection.isPending ||
+              publish.isPending ||
+              layoutTransitioning
+            }
+            addingSection={addSection.isPending}
+            onAddSection={async () => {
+              try {
+                await addSection.mutateAsync({ issueId: issue.id });
+              } catch (error) {
+                Alert.alert(
+                  "섹션을 추가하지 못했어요",
+                  userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
+                );
+              }
+            }}
             onUpdate={async (patch) => {
               const changesLayout = typeof patch.baseLayout === "string";
               if (changesLayout) setLayoutTransitioning(true);
@@ -296,7 +559,7 @@ export function MagazineEditPage() {
                 ]);
               } catch (error) {
                 Alert.alert(
-                  "잡지를 수정하지 못했어요",
+                  "매거진을 수정하지 못했어요",
                   userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
                 );
               } finally {
@@ -305,8 +568,8 @@ export function MagazineEditPage() {
             }}
             onPublish={() => {
               Alert.alert(
-                "이 잡지를 발행할까요?",
-                "발행하면 다른 사용자가 보고 구독할 수 있어요.",
+                "이 매거진을 발행할까요?",
+                "발행하면 다른 사용자가 보고 픽할 수 있어요.",
                 [
                   { text: "취소", style: "cancel" },
                   { text: "발행", onPress: () => publish.mutate(issue.id) }
@@ -319,7 +582,7 @@ export function MagazineEditPage() {
 
       {layoutTransitioning ? (
         <View
-          accessibilityLabel="잡지 레이아웃 적용 중"
+          accessibilityLabel="매거진 레이아웃 적용 중"
           accessibilityLiveRegion="polite"
           style={[
             styles.layoutLoadingOverlay,
@@ -339,7 +602,7 @@ export function MagazineEditPage() {
       >
         <View style={styles.sheetHeader}>
           <View style={{ flex: 1 }}>
-            <ShoplyText variant="titleMd">잡지 문장 편집</ShoplyText>
+            <ShoplyText variant="titleMd">매거진 문장 편집</ShoplyText>
             <ShoplyText variant="caption" color="textMuted">
               사실 정보는 고정되고 에디토리얼 문장만 바뀝니다.
             </ShoplyText>
@@ -357,7 +620,7 @@ export function MagazineEditPage() {
           multiline
           maxLength={editingBlockMaxLength}
           onChangeText={setDraftText}
-          placeholder="잡지 문장을 입력하세요"
+          placeholder="매거진 문장을 입력하세요"
           placeholderTextColor={theme.semantic.color.textMuted}
           style={[
             styles.textArea,
@@ -388,6 +651,73 @@ export function MagazineEditPage() {
                 text: draftText.trim()
               });
               setEditingBlock(null);
+            }}
+          />
+        </View>
+      </KeyboardAwareBottomSheet>
+
+      <KeyboardAwareBottomSheet
+        visible={Boolean(editingSection)}
+        onClose={() => setEditingSection(null)}
+        accessibilityLabel="섹션명 편집 닫기"
+        contentStyle={[styles.sheet, { backgroundColor: theme.semantic.color.surface }]}
+      >
+        <View style={styles.sheetHeader}>
+          <View style={{ flex: 1 }}>
+            <ShoplyText variant="titleMd">섹션명 바꾸기</ShoplyText>
+            <ShoplyText variant="caption" color="textMuted">
+              섹션마다 다른 주제와 흐름을 붙일 수 있어요.
+            </ShoplyText>
+          </View>
+          <Button
+            size="icon"
+            variant="tertiary"
+            accessibilityLabel="섹션명 편집 닫기"
+            icon={<X size={18} color={theme.semantic.color.text} />}
+            onPress={() => setEditingSection(null)}
+          />
+        </View>
+        <TextInput
+          accessibilityLabel="섹션명"
+          autoFocus
+          maxLength={22}
+          onChangeText={setSectionTitle}
+          placeholder="예: 이번 여름의 장면"
+          placeholderTextColor={theme.semantic.color.textMuted}
+          returnKeyType="done"
+          style={[
+            styles.input,
+            { borderColor: theme.semantic.color.border, color: theme.semantic.color.text }
+          ]}
+          value={sectionTitle}
+        />
+        <View style={styles.sheetFooter}>
+          <ShoplyText variant="caption" color="textMuted">
+            {sectionTitle.trim().length}/22
+          </ShoplyText>
+          <Button
+            disabled={
+              !editingSection ||
+              !sectionTitle.trim() ||
+              sectionTitle.trim() === editingSection.title ||
+              updateSection.isPending
+            }
+            label={updateSection.isPending ? "저장 중" : "섹션명 저장"}
+            onPress={async () => {
+              if (!editingSection) return;
+              try {
+                await updateSection.mutateAsync({
+                  issueId: issue.id,
+                  sectionId: editingSection.id,
+                  title: sectionTitle.trim()
+                });
+                setEditingSection(null);
+              } catch (error) {
+                Alert.alert(
+                  "섹션명을 바꾸지 못했어요",
+                  userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
+                );
+              }
             }}
           />
         </View>
@@ -475,7 +805,8 @@ export function MagazineEditPage() {
                     {source.productName ?? source.title ?? "리뷰 아이템"}
                   </ShoplyText>
                   <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-                    {source.brandName ?? "브랜드 미지정"} · @{source.authorNickname}
+                    {source.brandName ?? "브랜드 미지정"} ·{" "}
+                    {displayNickname(source.authorNickname, "작성자")}
                   </ShoplyText>
                 </View>
                 <Button
@@ -517,7 +848,7 @@ export function MagazineEditPage() {
           ) : null}
         </ScrollView>
       </KeyboardAwareBottomSheet>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -538,7 +869,7 @@ function EditionStudioHeader({ issue }: { issue: MagazineIssue }) {
     >
       <View style={styles.studioHeaderTop}>
         <Button
-          accessibilityLabel="잡지 상세로 돌아가기"
+          accessibilityLabel="매거진 상세로 돌아가기"
           icon={<ArrowLeft size={20} color={theme.semantic.color.text} />}
           onPress={() =>
             goBackOrReplace({
@@ -607,7 +938,7 @@ function MagazineGenerationState({ issue }: { issue: MagazineIssue }) {
         <View
           style={[styles.generationMonogram, { backgroundColor: theme.semantic.color.primarySoft }]}
         >
-          <ShoplySMonogram size={156} color={theme.semantic.color.primary} />
+          <ShoplyWordmark width={180} />
         </View>
         <ActivityIndicator color={theme.semantic.color.primary} size="large" />
         <View style={styles.generationCopy}>
@@ -616,7 +947,7 @@ function MagazineGenerationState({ issue }: { issue: MagazineIssue }) {
           </ShoplyText>
           <ShoplyText style={styles.generationTitle}>생성중입니다.</ShoplyText>
           <ShoplyText variant="bodyLg" color="textMuted" align="center">
-            활동 기록과 취향을 고르고, 실제 잡지처럼 문장과 페이지를 편집하고 있어요.
+            활동 기록과 취향을 고르고, 실제 매거진처럼 문장과 페이지를 편집하고 있어요.
           </ShoplyText>
         </View>
       </View>
@@ -624,94 +955,18 @@ function MagazineGenerationState({ issue }: { issue: MagazineIssue }) {
   );
 }
 
-function MagazineHeader({
-  issue,
-  subscribing,
-  deleting,
-  onEdit,
-  onDelete,
-  onSubscribe
-}: {
-  issue: MagazineIssue;
-  subscribing: boolean;
-  deleting: boolean;
-  onEdit?: () => void;
-  onDelete?: () => void;
-  onSubscribe: () => void;
-}) {
-  const theme = useShoplyTheme();
-  return (
-    <View
-      style={[
-        styles.header,
-        {
-          backgroundColor: theme.semantic.color.background,
-          borderColor: theme.semantic.color.border
-        }
-      ]}
-    >
-      <Button
-        accessibilityLabel="쇼플리 매거진 목록으로 돌아가기"
-        icon={<ArrowLeft size={20} color={theme.semantic.color.text} />}
-        onPress={() => goBackOrReplace("/(tabs)/shoply")}
-        size="icon"
-        variant="tertiary"
-      />
-      <View style={{ flex: 1 }}>
-        <ShoplyText variant="labelLg" numberOfLines={1}>
-          {issue.issueLabel}
-        </ShoplyText>
-        <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-          @{issue.owner.nickname}
-        </ShoplyText>
-      </View>
-      {onEdit ? (
-        <Button
-          accessibilityLabel="이 에디션 편집하기"
-          icon={<Edit3 size={16} color={theme.semantic.color.textInverse} />}
-          label="편집"
-          onPress={onEdit}
-          size="sm"
-        />
-      ) : null}
-      {onDelete ? (
-        <Button
-          accessibilityLabel="이 에디션 삭제하기"
-          disabled={deleting}
-          icon={<Trash2 size={17} color={theme.semantic.color.danger} />}
-          onPress={onDelete}
-          size="icon"
-          variant="tertiary"
-        />
-      ) : null}
-      {!issue.isOwner && issue.issueType === "custom" ? (
-        <Button
-          disabled={subscribing}
-          icon={
-            issue.isSubscribed ? (
-              <Check size={16} color={theme.semantic.color.primary} />
-            ) : (
-              <BookmarkPlus size={16} color={theme.semantic.color.textInverse} />
-            )
-          }
-          label={issue.isSubscribed ? "구독 중 · Pick" : "구독 + Pick"}
-          onPress={onSubscribe}
-          size="sm"
-          variant={issue.isSubscribed ? "secondary" : "primary"}
-        />
-      ) : null}
-    </View>
-  );
-}
-
 function MagazineEditorPanel({
   issue,
   busy,
+  addingSection,
+  onAddSection,
   onUpdate,
   onPublish
 }: {
   issue: MagazineIssue;
   busy: boolean;
+  addingSection: boolean;
+  onAddSection: () => void | Promise<void>;
   onUpdate: (patch: UpdateMagazineRequest) => void | Promise<void>;
   onPublish: () => void;
 }) {
@@ -719,6 +974,11 @@ function MagazineEditorPanel({
   const [title, setTitle] = useState(issue.revision.coverTitle ?? "");
   const [subtitle, setSubtitle] = useState(issue.revision.coverSubtitle ?? "");
   const [letter, setLetter] = useState(issue.revision.editorLetter ?? "");
+  const itemCount = issue.sections.reduce((total, section) => total + section.items.length, 0);
+  const nextSectionSlots = MAGAZINE_SECTION_SLOT_COUNTS[issue.baseLayout];
+  const canAddSection =
+    issue.sections.length < MAGAZINE_SECTION_LIMIT &&
+    itemCount + nextSectionSlots <= MAGAZINE_ITEM_LIMIT;
 
   return (
     <View
@@ -758,7 +1018,9 @@ function MagazineEditorPanel({
       <EditorInput label="표지 부제" maxLength={45} value={subtitle} onChangeText={setSubtitle} />
       <EditorInput
         label="에디터 레터"
-        maxLength={MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.baseLayout].editorLetter}
+        maxLength={
+          MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.cadence][issue.baseLayout].editorLetter
+        }
         multiline
         value={letter}
         onChangeText={setLetter}
@@ -778,9 +1040,33 @@ function MagazineEditorPanel({
       <View style={[styles.rule, { backgroundColor: theme.semantic.color.border }]} />
       <EditorLabel label="콘텐츠 구성" />
       <ShoplyText variant="bodyMd" color="textMuted">
-        지면의 빈 칸을 눌러 내 리뷰를 배치하세요. 리뷰를 고른 슬롯에만 문장이 한 번 생성되며,
-        이후에는 직접 수정할 수 있습니다.
+        각 섹션의 빈 칸을 눌러 내 리뷰를 배치하세요. 섹션명은 지면 제목 옆 편집 버튼에서 바꿀 수
+        있고, 리뷰를 고른 슬롯에만 문장이 한 번 생성됩니다.
       </ShoplyText>
+      <View style={styles.sectionCapacityRow}>
+        <View style={{ flex: 1, gap: 2 }}>
+          <ShoplyText variant="labelMd">
+            {issue.sections.length}개 섹션 · {itemCount}/{MAGAZINE_ITEM_LIMIT}개 항목
+          </ShoplyText>
+          <ShoplyText variant="caption" color="textMuted">
+            새 섹션에는 {nextSectionSlots}개의 빈 칸이 추가됩니다.
+          </ShoplyText>
+        </View>
+        <Button
+          accessibilityLabel="에디션에 새 섹션 추가"
+          disabled={busy || !canAddSection}
+          icon={<Plus size={17} color={theme.semantic.color.primary} />}
+          label={addingSection ? "추가 중" : "섹션 추가"}
+          onPress={onAddSection}
+          size="sm"
+          variant="secondary"
+        />
+      </View>
+      {!canAddSection ? (
+        <ShoplyText variant="caption" color="textMuted">
+          현재 레이아웃에서는 에디션의 최대 {MAGAZINE_ITEM_LIMIT}개 항목을 모두 구성했어요.
+        </ShoplyText>
+      ) : null}
 
       <View style={[styles.rule, { backgroundColor: theme.semantic.color.border }]} />
       <ShoplyText variant="caption" color="textMuted">
@@ -790,7 +1076,7 @@ function MagazineEditorPanel({
       <Button
         disabled={busy}
         icon={<Send size={17} color={theme.semantic.color.textInverse} />}
-        label={issue.status === "published" ? "수정본 재발행" : "잡지 발행하기"}
+        label={issue.status === "published" ? "수정본 재발행" : "매거진 발행하기"}
         onPress={onPublish}
       />
     </View>
@@ -940,14 +1226,9 @@ const styles = StyleSheet.create({
     lineHeight: 34
   },
   eyebrow: { letterSpacing: 1.4 },
-  header: {
-    alignItems: "center",
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    gap: 10,
-    minHeight: 58,
-    paddingHorizontal: 12
-  },
+  nativeHeaderAction: { backgroundColor: "transparent", borderWidth: 0, minHeight: 44 },
+  nativeHeaderActions: { alignItems: "center", flexDirection: "row", gap: 6 },
+  nativeHeaderBack: { alignItems: "center", height: 44, justifyContent: "center", width: 36 },
   generationBody: { alignItems: "center", flex: 1, gap: 20, justifyContent: "center", padding: 28 },
   generationCopy: { alignItems: "center", gap: 8, maxWidth: 330 },
   generationHeader: {
@@ -1022,8 +1303,37 @@ const styles = StyleSheet.create({
     transform: [{ rotate: "5deg" }],
     width: "38%"
   },
+  issueActionCopy: { flex: 1, gap: 3 },
+  issueActionIcon: {
+    alignItems: "center",
+    borderRadius: 18,
+    height: 36,
+    justifyContent: "center",
+    width: 36
+  },
+  issueActionRow: {
+    alignItems: "center",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    gap: 12,
+    minHeight: 70,
+    paddingHorizontal: 2,
+    paddingVertical: 10
+  },
+  issueActionsHeader: { alignItems: "center", flexDirection: "row", gap: 12 },
+  issueActionsHeadingCopy: { flex: 1, gap: 3 },
+  issueActionsSheet: {
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: 2,
+    paddingBottom: Platform.OS === "ios" ? 34 : 22,
+    paddingHorizontal: 20,
+    paddingTop: 18
+  },
   multiline: { minHeight: 110, textAlignVertical: "top" },
   rule: { height: StyleSheet.hairlineWidth, marginVertical: 6 },
+  sectionCapacityRow: { alignItems: "center", flexDirection: "row", gap: 12 },
   sheet: {
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,

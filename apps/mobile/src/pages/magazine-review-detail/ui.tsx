@@ -7,6 +7,7 @@ import { useMagazineIssue } from "@/entities/magazine";
 import { userFacingErrorMessage } from "@/shared/api/errors";
 import { goBackOrReplace } from "@/shared/lib/navigation";
 import { ReviewDetailViewer } from "@/widgets/review-detail-viewer";
+import { magazineReviewSummaries } from "./model/magazine-review-summaries";
 
 export function MagazineReviewDetailPage() {
   const { issueId, reviewId } = useLocalSearchParams<{
@@ -15,13 +16,11 @@ export function MagazineReviewDetailPage() {
   }>();
   const theme = useShoplyTheme();
   const issueQuery = useMagazineIssue(issueId);
-  const reviewIds = useMemo(() => {
-    const ids =
-      issueQuery.data?.sections.flatMap((section) =>
-        section.items.flatMap((item) => (item.reviewId ? [item.reviewId] : []))
-      ) ?? [];
-    return [...new Set(ids)];
-  }, [issueQuery.data]);
+  const reviewSummaries = useMemo(
+    () => magazineReviewSummaries(issueQuery.data),
+    [issueQuery.data]
+  );
+  const reviewIds = useMemo(() => reviewSummaries.map((review) => review.id), [reviewSummaries]);
   const activeReviewId = reviewId && reviewIds.includes(reviewId) ? reviewId : reviewIds[0];
 
   if (issueQuery.isPending) {
@@ -36,7 +35,7 @@ export function MagazineReviewDetailPage() {
         }}
       >
         <ActivityIndicator color={theme.semantic.color.primary} />
-        <ShoplyText color="textMuted">잡지의 리뷰 목록을 불러오고 있어요.</ShoplyText>
+        <ShoplyText color="textMuted">매거진의 리뷰 목록을 불러오고 있어요.</ShoplyText>
       </SafeAreaView>
     );
   }
@@ -52,12 +51,12 @@ export function MagazineReviewDetailPage() {
         }}
       >
         <View style={{ alignItems: "center", gap: 14 }}>
-          <ShoplyText variant="titleMd">잡지 리뷰를 열지 못했어요</ShoplyText>
+          <ShoplyText variant="titleMd">매거진 리뷰를 열지 못했어요</ShoplyText>
           <ShoplyText color="textMuted" align="center">
-            {userFacingErrorMessage(issueQuery.error, "잡지에 표시할 리뷰가 없습니다.")}
+            {userFacingErrorMessage(issueQuery.error, "매거진에 표시할 리뷰가 없습니다.")}
           </ShoplyText>
           <Button
-            label="잡지로 돌아가기"
+            label="매거진으로 돌아가기"
             onPress={() =>
               goBackOrReplace({
                 pathname: "/magazine/[issueId]",
@@ -74,6 +73,7 @@ export function MagazineReviewDetailPage() {
     <ReviewDetailViewer
       reviewId={activeReviewId}
       reviewIds={reviewIds}
+      reviewSummaries={reviewSummaries}
       sourceSurfaceOverride="magazine_detail"
     />
   );

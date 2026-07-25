@@ -1,59 +1,38 @@
-import { Image, StyleProp, View, ViewStyle } from "react-native";
-import Svg, { Defs, LinearGradient, Path, Rect, Stop, Text as SvgText } from "react-native-svg";
+import { StyleProp, View, ViewStyle } from "react-native";
+import Svg, { Path } from "react-native-svg";
 import { useShoplyTheme } from "@shoply/design-system";
-import homeWordmark from "../../../../assets/shoply-wordmark-home.png";
 
-type BrandTone = "brand" | "light";
-
-interface ShoplyBagMarkProps {
-  size?: number;
-  container?: boolean;
-  tone?: BrandTone;
-  style?: StyleProp<ViewStyle>;
-}
+type BrandTone = "adaptive" | "brand" | "light";
 
 interface ShoplyWordmarkProps {
+  accessibilityLabel?: string;
   width?: number;
   tone?: BrandTone;
   style?: StyleProp<ViewStyle>;
 }
 
-interface ShoplyBrandLockupProps {
-  compact?: boolean;
-  tone?: BrandTone;
-  style?: StyleProp<ViewStyle>;
-}
-
-interface ShoplySMonogramProps {
+interface ShoplyMonolithMarkProps {
   size?: number;
   color?: string;
-  variant?: "filled" | "outlined";
   accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
 }
 
+type ShoplyMonolithSMarkProps = ShoplyMonolithMarkProps;
+
 export function ShoplyHomeWordmark() {
-  return (
-    <Image
-      accessibilityIgnoresInvertColors
-      accessibilityLabel="Shoply"
-      accessibilityRole="image"
-      resizeMode="contain"
-      source={homeWordmark}
-      style={{ height: 32, width: 72 }}
-    />
-  );
+  return <ShoplyWordmark accessibilityLabel="Shoply" width={96} />;
 }
 
-export function ShoplySMonogram({
+export function ShoplyMonolithSMark({
   size = 24,
   color,
-  variant = "filled",
   accessibilityLabel = "쇼플리 매거진",
   style
-}: ShoplySMonogramProps) {
+}: ShoplyMonolithSMarkProps) {
   const theme = useShoplyTheme();
   const fill = color ?? theme.semantic.color.primary;
+
   return (
     <View style={[{ height: size, width: size }, style]}>
       <Svg
@@ -61,136 +40,85 @@ export function ShoplySMonogram({
         accessibilityRole="image"
         width={size}
         height={size}
-        viewBox="0 0 64 64"
+        viewBox="-53 0 368 368"
       >
-        <Path
-          d="M49 13.5C44.8 8.8 38.7 6 31.1 6C19.6 6 12 12.3 12 21.2C12 30.5 19.4 34.2 30.6 36.5C38.2 38.1 41.5 39.7 41.5 43.5C41.5 47.6 37.8 50 31.7 50C24.8 50 19.7 47.4 15.7 42.2L8 48.6C13.3 55.2 21.1 58.7 31.4 58.7C44.2 58.7 52.3 52.3 52.3 42.6C52.3 33.5 45.6 29.4 34.1 27C25.8 25.3 22.7 23.7 22.7 20.2C22.7 16.8 25.9 14.7 31.1 14.7C36.3 14.7 40.3 16.5 43.4 20.2L49 13.5Z"
-          fill={variant === "filled" ? fill : "none"}
-          stroke={variant === "outlined" ? fill : "none"}
-          strokeLinejoin="round"
-          strokeWidth={variant === "outlined" ? 4.4 : 0}
-        />
-        <Path
-          d="M16 8.5C23.7 4.1 35.9 2.5 46.7 8.3"
-          fill="none"
-          stroke={fill}
-          strokeLinecap="round"
-          strokeWidth={variant === "outlined" ? 3.4 : 2.6}
-          opacity={variant === "outlined" ? 0.72 : 0.55}
-        />
+        <Path fill={fill} d="M0 0H262V100H106V142H262V368H0V268H156V226H0Z" />
       </Svg>
     </View>
   );
 }
 
-export function ShoplyBagMark({
-  size = 44,
-  container = false,
-  tone = "brand",
+export function ShoplyMonolithMark({
+  size = 24,
+  color,
+  accessibilityLabel = "쇼플리 매거진",
   style
-}: ShoplyBagMarkProps) {
+}: ShoplyMonolithMarkProps) {
   const theme = useShoplyTheme();
-  const brand = theme.semantic.color.primary;
-  const bagFill = "#FFFFFF";
-  const letterFill = brand;
-  const outline = tone === "light" ? "#FFFFFF" : brand;
+  const fill = color ?? theme.semantic.color.primary;
 
   return (
     <View style={[{ height: size, width: size }, style]}>
-      <Svg width={size} height={size} viewBox="0 0 1024 1024" accessibilityLabel="Shoply">
-        {container ? (
-          <>
-            <Defs>
-              <LinearGradient id="shoply-mark-bg" x1="0" y1="0" x2="1024" y2="1024">
-                <Stop offset="0" stopColor="#554EF2" />
-                <Stop offset="1" stopColor="#5F4CEC" />
-              </LinearGradient>
-            </Defs>
-            <Rect x="0" y="0" width="1024" height="1024" rx="230" fill="url(#shoply-mark-bg)" />
-          </>
-        ) : null}
-        <Path
-          d="M278 344C278 318 299 296 326 296H700C727 296 748 318 748 344L777 755C780 789 753 819 718 819H309C275 819 248 789 251 755L278 344Z"
-          fill={bagFill}
-          stroke={outline}
-          strokeWidth={container ? 0 : 30}
-          strokeLinejoin="round"
-        />
-        <Path
-          d="M389 363V236C389 167 444 112 512 112C580 112 635 167 635 236V363"
-          fill="none"
-          stroke={outline}
-          strokeWidth="74"
-          strokeLinecap="round"
-        />
-        <Path
-          d="M389 363V236C389 167 444 112 512 112C580 112 635 167 635 236V363"
-          fill="none"
-          stroke={bagFill}
-          strokeWidth="36"
-          strokeLinecap="round"
-        />
-        <Path
-          d="M389 363V236C389 167 444 112 512 112C580 112 635 167 635 236V363"
-          fill="none"
-          stroke={outline}
-          strokeOpacity={container ? 0 : 0.18}
-          strokeWidth="4"
-          strokeLinecap="round"
-        />
-        <Path d="M367 363A22 22 0 1 0 411 363A22 22 0 1 0 367 363Z" fill={letterFill} />
-        <Path d="M613 363A22 22 0 1 0 657 363A22 22 0 1 0 613 363Z" fill={letterFill} />
-        <SvgText
-          x="512"
-          y="592"
-          textAnchor="middle"
-          alignmentBaseline="middle"
-          fontFamily="Arial"
-          fontSize="330"
-          fontWeight="800"
-          fill={letterFill}
-        >
-          S
-        </SvgText>
+      <Svg
+        accessibilityLabel={accessibilityLabel}
+        accessibilityRole="image"
+        width={size}
+        height={size}
+        viewBox="0 0 1024 1024"
+      >
+        <Path fill={fill} d="M72 112H334V212H178V254H334V480H72V380H228V338H72Z" />
+        <Path fill={fill} d="M358 112H466V250H548V112H656V480H548V350H466V480H358Z" />
+        <Path fill={fill} fillRule="evenodd" d="M680 112H952V480H680ZM788 212V380H844V212Z" />
+        <Path fill={fill} fillRule="evenodd" d="M72 520H340V748H178V912H72ZM178 620V668H236V620Z" />
+        <Path fill={fill} d="M364 520H470V806H652V912H364Z" />
+        <Path fill={fill} d="M676 520H788L814 620L840 520H952V624L870 746V912H758V746L676 624Z" />
       </Svg>
     </View>
   );
 }
 
-export function ShoplyWordmark({ width = 150, tone = "brand", style }: ShoplyWordmarkProps) {
+export function ShoplyWordmark({
+  accessibilityLabel = "Shoply",
+  width = 150,
+  tone = "adaptive",
+  style
+}: ShoplyWordmarkProps) {
   const theme = useShoplyTheme();
-  const color = tone === "light" ? "#FFFFFF" : theme.semantic.color.primary;
-  const height = Math.round(width * 0.34);
+  const color =
+    tone === "light" || (tone === "adaptive" && theme.semantic.mode === "dark")
+      ? "#FFFFFF"
+      : theme.semantic.color.primary;
+  const height = Math.round((width * 320) / 1440);
 
   return (
     <View style={[{ height, width }, style]}>
-      <Svg width={width} height={height} viewBox="0 0 320 110" accessibilityLabel="Shoply wordmark">
-        <SvgText
-          x="8"
-          y="76"
+      <Svg
+        accessibilityLabel={accessibilityLabel}
+        accessibilityRole="image"
+        width={width}
+        height={height}
+        viewBox="0 0 1440 320"
+      >
+        <Path fill={color} d="M36 40H234V106H114V130H234V280H36V214H156V190H36Z" />
+        <Path fill={color} d="M258 40H334V130H380V40H456V280H380V190H334V280H258Z" />
+        <Path fill={color} fillRule="evenodd" d="M480 40H690V280H480ZM558 106V214H612V106Z" />
+        <Path
           fill={color}
-          fontFamily="Snell Roundhand, Brush Script MT, cursive"
-          fontSize="82"
-          fontWeight="700"
-          letterSpacing="0"
-          transform="rotate(-4 160 55)"
-        >
-          Shoply
-        </SvgText>
+          fillRule="evenodd"
+          d="M714 40H924V190H790V280H714ZM790 106V142H848V106Z"
+        />
+        <Path
+          fill={theme.semantic.color.primary}
+          stroke="#111722"
+          strokeLinejoin="round"
+          strokeWidth={6}
+          d="M948 40H1024V214H1158V280H948Z"
+        />
+        <Path
+          fill={color}
+          d="M1182 40H1268L1293 112L1318 40H1404V114L1332 192V280H1254V192L1182 114Z"
+        />
       </Svg>
-    </View>
-  );
-}
-
-export function ShoplyBrandLockup({
-  compact = false,
-  tone = "brand",
-  style
-}: ShoplyBrandLockupProps) {
-  return (
-    <View style={[{ alignItems: "center", flexDirection: "row", gap: compact ? 8 : 12 }, style]}>
-      <ShoplyBagMark size={compact ? 34 : 52} container tone={tone} />
-      <ShoplyWordmark width={compact ? 128 : 176} tone={tone} />
     </View>
   );
 }

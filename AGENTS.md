@@ -24,6 +24,9 @@ Product rules:
 - Light mode defaults to white surfaces and the Shoply primary token; dark mode follows phone settings.
 - Token order is primitive -> semantic -> component -> theme.
 - Home uses a 2-column media-first review grid. Search review/media results use a 3-column grid. Review detail is full-bleed media, not a small card.
+- Every review-list surface (home, search, profile, activity, and horizontal rails) keeps video tiles as native video. Show the native paused first frame, then autoplay every video at least 1% inside the viewport muted and looped, with no concurrency cap or blanket scroll pause.
+- Never substitute an image cover, thumbnail, or generated poster for a review-list video. Pause on viewport exit, focus loss, app background, or blocking overlay; prewarm inactive players only one row or card ahead in the current scroll direction.
+- A horizontal rail heading may prewarm its paused native first frames, but must not start playback; combine the rail content's actual vertical intersection with each card's horizontal 1% viewability.
 - Only real OAuth login surfaces should be implemented in the client.
 - Motion matters: use Reanimated/haptics for press feedback, icon toggles, sticker reveal, smooth feed interactions, and infinite scrolling.
 

@@ -2,7 +2,8 @@ import { Redirect } from "expo-router";
 import { useSession } from "@/app/providers/session-provider";
 
 export default function IndexRoute() {
-  const { user, initializing, hasRequiredConsents, policyStateLoaded, onboardingCompleted } = useSession();
+  const { user, initializing, hasRequiredConsents, policyStateLoaded, onboardingCompleted } =
+    useSession();
 
   if (initializing || (user && !policyStateLoaded)) {
     return null;

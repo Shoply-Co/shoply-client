@@ -1,0 +1,40 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="1024"
+  height="1024"
+  viewBox="0 0 1024 1024"
+  role="img"
+  aria-labelledby="shoply-monolith-stacked-splash-title shoply-monolith-stacked-splash-description"
+  shape-rendering="geometricPrecision"
+>
+  <title id="shoply-monolith-stacked-splash-title">Shoply monolith splash mark</title>
+  <desc id="shoply-monolith-stacked-splash-description">
+    A padded transparent Shoply SHO over PLY mark for native splash screens.
+  </desc>
+
+  <g transform="translate(92.16 92.16) scale(0.82)">
+    <path fill="#FFFFFF" d="M72 112H334V212H178V254H334V480H72V380H228V338H72Z" />
+    <path fill="#FFFFFF" d="M358 112H466V250H548V112H656V480H548V350H466V480H358Z" />
+    <path
+      fill="#FFFFFF"
+      fill-rule="evenodd"
+      d="M680 112H952V480H680ZM788 212V380H844V212Z"
+    />
+    <path
+      fill="#FFFFFF"
+      fill-rule="evenodd"
+      d="M72 520H340V748H178V912H72ZM178 620V668H236V620Z"
+    />
+    <path
+      fill="#6266F1"
+      stroke="#111722"
+      stroke-width="10"
+      stroke-linejoin="round"
+      d="M364 520H470V806H652V912H364Z"
+    />
+    <path
+      fill="#FFFFFF"
+      d="M676 520H788L814 620L840 520H952V624L870 746V912H758V746L676 624Z"
+    />
+  </g>
+</svg>

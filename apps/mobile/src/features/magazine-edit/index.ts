@@ -1,10 +1,10 @@
 export {
+  useAddMagazineSection,
   useDeleteMagazine,
   useFillMagazineSlot,
   usePublishMagazine,
   useRegenerateMagazineBlock,
-  useUpdateMagazineItems,
   useUpdateMagazine,
   useUpdateMagazineBlock,
-  useUpsertMagazineDeal
+  useUpdateMagazineSection
 } from "./api/use-magazine-edit";

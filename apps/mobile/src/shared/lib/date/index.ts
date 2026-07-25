@@ -1,1 +1,0 @@
-export { formatMonthDay } from "./format";

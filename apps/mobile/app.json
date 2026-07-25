@@ -2,18 +2,18 @@
   "expo": {
     "name": "Shoply",
     "slug": "shoply",
-    "version": "0.3.0",
+    "version": "0.4.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "scheme": "shoply",
-    "runtimeVersion": "0.3.0",
+    "runtimeVersion": "0.4.0",
     "ios": {
       "icon": "./assets/ios-icon.png",
       "supportsTablet": true,
       "bundleIdentifier": "com.shply.app",
       "appleTeamId": "XSGLM3JWK9",
-      "buildNumber": "4",
+      "buildNumber": "18",
       "config": {
         "usesNonExemptEncryption": false
       },
@@ -30,9 +30,8 @@
     "android": {
       "package": "com.shply.app",
       "adaptiveIcon": {
-        "backgroundColor": "#5D52EE",
+        "backgroundColor": "#6266F1",
         "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
@@ -80,16 +79,20 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#FFFFFF",
-          "image": "./assets/shoply-wordmark-splash.png",
+          "backgroundColor": "#6266F1",
+          "image": "./assets/shoply-monolith-splash.png",
           "imageWidth": 160,
           "resizeMode": "contain",
+          "android": {
+            "imageWidth": 132
+          },
           "dark": {
-            "backgroundColor": "#17181D",
-            "image": "./assets/shoply-wordmark-splash.png"
+            "backgroundColor": "#6266F1",
+            "image": "./assets/shoply-monolith-splash.png"
           }
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {

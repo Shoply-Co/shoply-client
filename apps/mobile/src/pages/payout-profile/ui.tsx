@@ -1,12 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
-import { ArrowLeft } from "lucide-react-native";
 import { ReactNode, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
   Platform,
-  Pressable,
   StyleProp,
   StyleSheet,
   TextInput,
@@ -15,14 +13,19 @@ import {
   ViewStyle
 } from "react-native";
 import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { Button, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
 import { useSession } from "@/app/providers/session-provider";
-import { useAccountOverview } from "@/entities/user";
-import { apiRequest } from "@/shared/api/client";
-import { goBackOrReplace } from "@/shared/lib/navigation";
+import {
+  accountOverviewQueryKey,
+  saveIndividualTaxProfile,
+  useAccountOverview,
+  verifyPayoutBank,
+  verifyPayoutIdentity,
+  verifyPayoutPhone
+} from "@/entities/user";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
-import type { PayoutProfile, TaxProfile } from "@/shared/api/generated/shoply";
+import { TextBackButton } from "@/shared/ui/text-back-button";
+import type { PayoutProfile } from "@/shared/api/generated/shoply";
 
 export function PayoutProfilePage() {
   const theme = useShoplyTheme();
@@ -43,11 +46,16 @@ export function PayoutProfilePage() {
   const [submitting, setSubmitting] = useState<string | null>(null);
 
   const syncAccount = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["account", "overview"] });
+    await queryClient.invalidateQueries({ queryKey: accountOverviewQueryKey });
     await refreshSessionState();
   };
 
-  const run = async (key: string, action: () => Promise<unknown>, successMessage: string) => {
+  const run = async (
+    key: string,
+    action: () => Promise<unknown>,
+    successMessage: string,
+    onSuccess?: () => void
+  ) => {
     if (!user) {
       router.replace("/login");
       return;
@@ -56,6 +64,7 @@ export function PayoutProfilePage() {
     try {
       await action();
       await syncAccount();
+      onSuccess?.();
       Alert.alert("저장 완료", successMessage);
     } catch (error) {
       Alert.alert(
@@ -67,19 +76,7 @@ export function PayoutProfilePage() {
     }
   };
 
-  const verifyIdentity = () =>
-    run(
-      "identity",
-      () =>
-        apiRequest("/users/me/payout-profile/identity-verifications", {
-          method: "POST",
-          body: JSON.stringify({
-            provider: "manual",
-            method: "mobile"
-          })
-        }),
-      "본인확인 상태가 저장됐어요."
-    );
+  const verifyIdentity = () => run("identity", verifyPayoutIdentity, "본인확인 상태가 저장됐어요.");
 
   const verifyPhone = () => {
     if (phoneNumber.trim().length < 8) {
@@ -88,15 +85,9 @@ export function PayoutProfilePage() {
     }
     run(
       "phone",
-      () =>
-        apiRequest("/users/me/payout-profile/phone-verifications", {
-          method: "POST",
-          body: JSON.stringify({
-            phoneNumber,
-            method: "sms"
-          })
-        }),
-      "휴대폰 확인 상태가 저장됐어요."
+      () => verifyPayoutPhone(phoneNumber),
+      "휴대폰 확인 상태가 저장됐어요.",
+      () => setPhoneNumber("")
     );
   };
 
@@ -107,19 +98,13 @@ export function PayoutProfilePage() {
     }
     run(
       "bank",
-      () =>
-        apiRequest("/users/me/payout-profile/bank-account-verifications", {
-          method: "POST",
-          body: JSON.stringify({
-            provider: "manual",
-            bankCode,
-            accountNumber,
-            holderName,
-            verificationType: "manual",
-            holderNameMatchesIdentity: Boolean(holderName.trim())
-          })
-        }),
-      "계좌 확인 상태가 저장됐어요."
+      () => verifyPayoutBank({ bankCode, accountNumber, holderName }),
+      "계좌 확인 상태가 저장됐어요.",
+      () => {
+        setBankCode("");
+        setAccountNumber("");
+        setHolderName("");
+      }
     );
   };
 
@@ -130,28 +115,22 @@ export function PayoutProfilePage() {
     }
     run(
       "tax",
-      () =>
-        apiRequest<TaxProfile>("/users/me/tax-profile", {
-          method: "PUT",
-          body: JSON.stringify({
-            legalName,
-            taxIdentifierType: "none",
-            residentType: "resident",
-            nationalityType: "korean",
-            businessType: "individual_none",
-            incomeTypeDefault: "other_income",
-            taxReportRequired: false
-          })
-        }),
-      "세무 정보가 저장됐어요."
+      () => saveIndividualTaxProfile(legalName),
+      "세무 정보가 저장됐어요.",
+      () => setLegalName("")
     );
   };
 
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
+        <View style={styles.topBar}>
+          <TextBackButton />
+          <View style={{ flex: 1 }}>
+            <ShoplyText variant="titleLg">지급 정보</ShoplyText>
+          </View>
+        </View>
+      </AdaptiveStickyHeader>
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -162,17 +141,7 @@ export function PayoutProfilePage() {
           onScroll={onScroll}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
-          stickyHeaderIndices={[0]}
         >
-          <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
-            <View style={styles.topBar}>
-              <TextBackButton />
-              <View style={{ flex: 1 }}>
-                <ShoplyText variant="titleLg">지급 정보</ShoplyText>
-              </View>
-            </View>
-          </AdaptiveStickyHeader>
-
           {!user ? (
             <View
               style={[
@@ -199,10 +168,23 @@ export function PayoutProfilePage() {
             />
           ) : (
             <>
+              <View style={styles.pageLead}>
+                <ShoplyText variant="caption" color="primary" style={styles.pageEyebrow}>
+                  PAYOUT 04
+                </ShoplyText>
+                <ShoplyText variant="titleMd">지급 준비 상태</ShoplyText>
+                <ShoplyText variant="bodyMd" color="textMuted">
+                  계좌번호처럼 민감한 값은 입력할 때만 확인하고, 저장된 값은 마스킹해 표시해요.
+                </ShoplyText>
+              </View>
+
               <View
                 style={[
                   styles.summaryPanel,
-                  { backgroundColor: theme.semantic.color.surfaceMuted }
+                  {
+                    backgroundColor: theme.semantic.color.primarySoft,
+                    borderColor: theme.semantic.color.primary
+                  }
                 ]}
               >
                 <View style={styles.summaryTop}>
@@ -220,6 +202,7 @@ export function PayoutProfilePage() {
               </View>
 
               <StepPanel
+                index="01"
                 title="본인확인"
                 description="본인확인을 진행해주세요."
                 ready={Boolean(payout?.identityVerified)}
@@ -229,6 +212,7 @@ export function PayoutProfilePage() {
               />
 
               <StepPanel
+                index="02"
                 title="휴대폰"
                 description={
                   account?.me.phoneVerifiedAt
@@ -249,6 +233,7 @@ export function PayoutProfilePage() {
               </StepPanel>
 
               <StepPanel
+                index="03"
                 title="계좌"
                 description={payout?.bankAccountMasked ?? "계좌 확인이 필요해요."}
                 ready={Boolean(payout?.bankVerified)}
@@ -280,6 +265,7 @@ export function PayoutProfilePage() {
               </StepPanel>
 
               <StepPanel
+                index="04"
                 title="세무"
                 description={
                   tax ? `현재 상태 ${taxStatusLabel(tax.status)}` : "세무 정보를 입력해주세요."
@@ -295,7 +281,7 @@ export function PayoutProfilePage() {
           )}
         </Animated.ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -346,6 +332,7 @@ function StatePanel({
 }
 
 function StepPanel({
+  index,
   title,
   description,
   ready,
@@ -354,6 +341,7 @@ function StepPanel({
   onPress,
   children
 }: {
+  index: string;
   title: string;
   description: string;
   ready: boolean;
@@ -364,9 +352,31 @@ function StepPanel({
 }) {
   const theme = useShoplyTheme();
   return (
-    <View style={[styles.panel, { backgroundColor: theme.semantic.color.surfaceMuted }]}>
+    <View
+      style={[
+        styles.panel,
+        {
+          backgroundColor: theme.semantic.color.surface,
+          borderColor: theme.semantic.color.border
+        }
+      ]}
+    >
       <View style={styles.stepHeader}>
-        <View style={{ flex: 1 }}>
+        <View
+          style={[
+            styles.stepIndex,
+            {
+              backgroundColor: ready
+                ? theme.semantic.color.successFill
+                : theme.semantic.color.primary
+            }
+          ]}
+        >
+          <ShoplyText variant="caption" color="textInverse" style={styles.stepIndexLabel}>
+            {index}
+          </ShoplyText>
+        </View>
+        <View style={styles.stepCopy}>
           <ShoplyText variant="titleMd">{title}</ShoplyText>
           <ShoplyText variant="caption" color="textMuted" numberOfLines={2}>
             {description}
@@ -390,20 +400,36 @@ function StepPanel({
 function Field({
   label,
   style,
+  onBlur,
+  onFocus,
   ...props
 }: TextInputProps & { label: string; style?: StyleProp<ViewStyle> }) {
   const theme = useShoplyTheme();
+  const [focused, setFocused] = useState(false);
   return (
     <View style={[styles.fieldGroup, style]}>
       <ShoplyText variant="labelMd">{label}</ShoplyText>
       <TextInput
         {...props}
+        accessibilityLabel={props.accessibilityLabel ?? label}
+        autoCorrect={false}
+        onBlur={(event) => {
+          setFocused(false);
+          onBlur?.(event);
+        }}
+        onFocus={(event) => {
+          setFocused(true);
+          onFocus?.(event);
+        }}
         placeholderTextColor={theme.component.input.placeholder}
+        selectionColor={theme.semantic.color.primary}
         style={[
           styles.input,
           {
             backgroundColor: theme.component.input.background,
-            borderColor: theme.component.input.border,
+            borderColor: focused
+              ? theme.component.input.focusedBorder
+              : theme.component.input.border,
             color: theme.component.input.text
           }
         ]}
@@ -465,21 +491,6 @@ function formatDate(value: string) {
   return date.toLocaleDateString("ko-KR");
 }
 
-function TextBackButton() {
-  const theme = useShoplyTheme();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="뒤로 가기"
-      hitSlop={10}
-      onPress={() => goBackOrReplace()}
-      style={({ pressed }) => [styles.iconBackButton, { opacity: pressed ? 0.68 : 1 }]}
-    >
-      <ArrowLeft size={22} color={theme.semantic.color.text} />
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
   content: {
     gap: 14,
@@ -490,14 +501,22 @@ const styles = StyleSheet.create({
     gap: 6
   },
   input: {
-    borderRadius: 10,
+    borderRadius: 14,
     borderWidth: 1,
-    fontSize: 15,
-    minHeight: 46,
-    paddingHorizontal: 12
+    fontSize: 16,
+    minHeight: 54,
+    paddingHorizontal: 14
+  },
+  pageEyebrow: {
+    letterSpacing: 1
+  },
+  pageLead: {
+    gap: 4,
+    paddingBottom: 2
   },
   panel: {
-    borderRadius: 8,
+    borderRadius: 16,
+    borderWidth: 1,
     gap: 12,
     padding: 16
   },
@@ -518,12 +537,28 @@ const styles = StyleSheet.create({
     paddingVertical: 5
   },
   stepHeader: {
-    alignItems: "center",
+    alignItems: "flex-start",
     flexDirection: "row",
     gap: 10
   },
-  summaryPanel: {
+  stepCopy: {
+    flex: 1,
+    gap: 2
+  },
+  stepIndex: {
+    alignItems: "center",
     borderRadius: 8,
+    height: 34,
+    justifyContent: "center",
+    width: 34
+  },
+  stepIndexLabel: {
+    fontVariant: ["tabular-nums"],
+    letterSpacing: 0.5
+  },
+  summaryPanel: {
+    borderRadius: 16,
+    borderWidth: 1,
     gap: 8,
     padding: 16
   },
@@ -542,19 +577,12 @@ const styles = StyleSheet.create({
     padding: 16
   },
   stickyHeader: {
-    marginHorizontal: -16,
-    paddingHorizontal: 16,
+    paddingHorizontal: 8,
     paddingVertical: 4
   },
   topBar: {
     alignItems: "center",
     flexDirection: "row",
-    gap: 10
-  },
-  iconBackButton: {
-    alignItems: "center",
-    height: 44,
-    justifyContent: "center",
-    width: 44
+    gap: 6
   }
 });

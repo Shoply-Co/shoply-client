@@ -19,6 +19,7 @@ export interface KeyboardAwareBottomSheetProps extends PropsWithChildren {
   animationType?: ModalProps["animationType"];
   backdropStyle?: StyleProp<ViewStyle>;
   contentStyle?: StyleProp<ViewStyle>;
+  dismissible?: boolean;
   keyboardVerticalOffset?: number;
 }
 
@@ -29,6 +30,7 @@ export function KeyboardAwareBottomSheet({
   animationType = "slide",
   backdropStyle,
   contentStyle,
+  dismissible = true,
   keyboardVerticalOffset = 0,
   children
 }: KeyboardAwareBottomSheetProps) {
@@ -43,14 +45,16 @@ export function KeyboardAwareBottomSheet({
       transparent
       animationType={animationType}
       presentationStyle="overFullScreen"
-      onRequestClose={close}
+      onRequestClose={dismissible ? close : () => undefined}
     >
       <View style={styles.root}>
         <Pressable
+          accessible={dismissible}
           accessibilityRole="button"
           accessibilityLabel={accessibilityLabel}
+          disabled={!dismissible}
           style={[styles.backdrop, backdropStyle]}
-          onPress={close}
+          onPress={dismissible ? close : undefined}
         />
         <KeyboardAvoidingView
           behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -58,7 +62,9 @@ export function KeyboardAwareBottomSheet({
           pointerEvents="box-none"
           style={styles.keyboardAvoider}
         >
-          <View style={contentStyle}>{children}</View>
+          <View accessibilityViewIsModal style={contentStyle}>
+            {children}
+          </View>
         </KeyboardAvoidingView>
       </View>
     </Modal>

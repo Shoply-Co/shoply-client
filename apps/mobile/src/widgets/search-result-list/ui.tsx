@@ -1,17 +1,10 @@
 import { FlashList, type FlashListRef } from "@shopify/flash-list";
 import * as Haptics from "expo-haptics";
-import { router, useLocalSearchParams } from "expo-router";
+import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { SlidersHorizontal, X } from "lucide-react-native";
 import type { ReactNode } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  ActivityIndicator,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  View
-} from "react-native";
+import { ActivityIndicator, Platform, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import Animated, { FadeIn } from "react-native-reanimated";
 import {
   Button,
@@ -32,14 +25,20 @@ import {
 } from "@/features/catalog-filter-input";
 import {
   createReviewDetailFeedKey,
+  DEFAULT_SEARCH_REVIEWS_REFRESH_SEED,
+  getReviewTileDatasetIdentity,
+  getReviewTileItemType,
   ReviewTile,
   setReviewDetailFeedContext,
   type ReviewSummary,
   useReviewActivityState,
   useReviewTileVideoPreview,
+  useReviewTileViewabilityRefresh,
   useSearchReviews
 } from "@/entities/review";
 import { useSession } from "@/app/providers/session-provider";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useScrollResponsiveChrome } from "@/shared/ui/scroll-responsive-chrome";
 
 const priceRanges = [
   { id: "all", label: "전체 구매 가격", min: null, max: null },
@@ -51,10 +50,11 @@ const priceRanges = [
 
 type PriceRangeId = (typeof priceRanges)[number]["id"];
 
-const SEARCH_QUERY_DEBOUNCE_MS = 180;
-
 export function SearchResultList() {
   const theme = useShoplyTheme();
+  const scrollMotion = useScrollResponsiveChrome();
+  const insets = useSafeAreaInsets();
+  const screenIsFocused = useIsFocused();
   const { user } = useSession();
   const listRef = useRef<FlashListRef<ReviewSummary>>(null);
   const params = useLocalSearchParams<{ q?: string | string[] }>();
@@ -75,12 +75,14 @@ export function SearchResultList() {
   const [draftPriceMaxText, setDraftPriceMaxText] = useState("");
   const [draftFilterValues, setDraftFilterValues] = useState<CatalogFilterValueMap>({});
   const [draftPreferenceFiltersEnabled, setDraftPreferenceFiltersEnabled] = useState(false);
-  const [debouncedQuery, setDebouncedQuery] = useState(initialQuery);
-  const [refreshSeed, setRefreshSeed] = useState(createFeedRefreshSeed);
+  const [submittedQuery, setSubmittedQuery] = useState(initialQuery);
+  const [refreshSeed, setRefreshSeed] = useState(() =>
+    initialQuery.trim() ? createSearchPresentationSeed() : DEFAULT_SEARCH_REVIEWS_REFRESH_SEED
+  );
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const [searchInputLoading, setSearchInputLoading] = useState(Boolean(initialQuery.trim()));
   const pullRefreshSawFetchRef = useRef(false);
-  const videoPreview = useReviewTileVideoPreview();
+  const scrollOffsetRef = useRef(0);
   const categoryQuery = useReviewCategoryTree();
   const categoryOptions = categoryQuery.data ?? [];
   const activityQuery = useReviewActivityState(Boolean(user));
@@ -124,24 +126,24 @@ export function SearchResultList() {
   );
   const reviewFilters = useMemo(
     () => ({
-      query: debouncedQuery,
+      query: submittedQuery,
       categoryId: requestCategoryId,
       priceMin: effectivePriceMin,
       priceMax: effectivePriceMax,
-      userId: debouncedQuery.trim() ? null : (user?.id ?? null),
+      userId: submittedQuery.trim() ? null : (user?.id ?? null),
       facetFilters
     }),
     [
-      debouncedQuery,
       effectivePriceMax,
       effectivePriceMin,
       facetFilters,
       requestCategoryId,
+      submittedQuery,
       user?.id
     ]
   );
   const scrollResetKey = JSON.stringify({
-    query: debouncedQuery.trim(),
+    query: submittedQuery.trim(),
     categoryId: requestCategoryId ?? null,
     priceMin: effectivePriceMin,
     priceMax: effectivePriceMax,
@@ -149,13 +151,9 @@ export function SearchResultList() {
   });
   const searchQuery = useSearchReviews(reviewFilters, refreshSeed);
   const { data: serverReviews = [], isError, isFetching, refetch } = searchQuery;
-  const showGridSkeleton =
-    searchQuery.isPending ||
-    (searchQuery.isPlaceholderData && !pullRefreshing && !searchQuery.isFetchingNextPage);
+  const showGridSkeleton = searchQuery.isPending && !serverReviews.length;
   const searchInFlight =
-    !pullRefreshing &&
-    !searchQuery.isFetchingNextPage &&
-    (query.trim() !== debouncedQuery.trim() || (searchInputLoading && isFetching));
+    !pullRefreshing && !searchQuery.isFetchingNextPage && searchInputLoading && isFetching;
 
   useEffect(() => {
     if (!pullRefreshing) {
@@ -173,18 +171,10 @@ export function SearchResultList() {
   }, [pullRefreshing, searchQuery.isFetching, searchQuery.isFetchingNextPage]);
 
   useEffect(() => {
-    const timeout = setTimeout(() => {
-      setDebouncedQuery(query);
-      setSearchInputLoading(Boolean(query.trim()));
-    }, SEARCH_QUERY_DEBOUNCE_MS);
-    return () => clearTimeout(timeout);
-  }, [query]);
-
-  useEffect(() => {
     const nextQuery = routeQuery(params.q);
     if (!nextQuery) return;
     setQuery(nextQuery);
-    setDebouncedQuery(nextQuery);
+    setSubmittedQuery(nextQuery);
     setSearchInputLoading(Boolean(nextQuery.trim()));
   }, [params.q]);
 
@@ -195,7 +185,9 @@ export function SearchResultList() {
   }, [searchQuery.isFetching, searchQuery.isFetchingNextPage]);
 
   useLayoutEffect(() => {
+    if (scrollOffsetRef.current <= 1) return;
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    scrollOffsetRef.current = 0;
   }, [scrollResetKey]);
 
   useEffect(() => {
@@ -258,7 +250,7 @@ export function SearchResultList() {
     Number(Boolean(categoryId || parentCategoryId)) +
     Number(priceRangeId !== "all" || Boolean(priceMinText || priceMaxText)) +
     Number(facetFilters.length > 0);
-  const hasActiveSearch = Boolean(query.trim() || activeFilterCount);
+  const hasActiveSearch = Boolean(submittedQuery.trim() || activeFilterCount);
 
   const resetFilters = () => {
     setCategoryId(null);
@@ -329,6 +321,21 @@ export function SearchResultList() {
     setDraftPriceRangeId("all");
     setDraftPriceMaxText(value);
   };
+  const submitSearch = () => {
+    const nextQuery = query.trim();
+    setQuery(nextQuery);
+    setSearchInputLoading(true);
+    // A submitted search starts a new presentation session even when the text
+    // is unchanged. TanStack Query keeps pagination stable under this seed,
+    // while the backend rotates only inside relevance score bands.
+    setRefreshSeed(createSearchPresentationSeed());
+    setSubmittedQuery(nextQuery);
+  };
+  const clearSearch = () => {
+    setQuery("");
+    setSearchInputLoading(false);
+    setSubmittedQuery("");
+  };
   const resultData = serverReviews;
   const displayedData = useMemo(
     () =>
@@ -338,6 +345,23 @@ export function SearchResultList() {
       })),
     [activityQuery.data, resultData]
   );
+  const searchFallback = searchQuery.searchMeta?.fallback;
+  const fallbackNotice =
+    searchFallback?.applied && searchFallback.selectedLevel !== "category_only"
+      ? fallbackNoticeText(searchFallback.displayLabel, submittedQuery)
+      : null;
+  const terminalFallbackAction =
+    searchFallback?.selectedLevel === "category_only" ? searchFallback.terminalAction : null;
+  const videoPreview = useReviewTileVideoPreview({
+    enabled: screenIsFocused && !filtersOpen,
+    reviews: displayedData,
+    prewarmItemCount: 3
+  });
+  const previewDataIdentity = useMemo(
+    () => getReviewTileDatasetIdentity(displayedData),
+    [displayedData]
+  );
+  useReviewTileViewabilityRefresh(listRef, previewDataIdentity, videoPreview.resetViewableItems);
 
   const openReviewDetail = (reviewId: string, index: number) => {
     const feedKey = createReviewDetailFeedKey("search");
@@ -354,6 +378,28 @@ export function SearchResultList() {
     });
     router.push({ pathname: "/review/[reviewId]", params: { reviewId, feedKey } });
   };
+  const openFallbackCategory = () => {
+    const fallbackCategoryId = terminalFallbackAction?.categoryId;
+    if (!fallbackCategoryId) return;
+
+    const rootCategory = categoryOptions.find((item) => item.id === fallbackCategoryId);
+    const childOwner = rootCategory
+      ? null
+      : categoryOptions.find((item) =>
+          item.children?.some((child) => child.id === fallbackCategoryId)
+        );
+    if (!rootCategory && !childOwner) return;
+
+    setQuery("");
+    setSubmittedQuery("");
+    setParentCategoryId(rootCategory?.id ?? childOwner?.id ?? null);
+    setCategoryId(rootCategory ? null : fallbackCategoryId);
+    setFilterValues({});
+    setPreferenceFiltersEnabled(false);
+    setSearchInputLoading(true);
+    setRefreshSeed(createSearchPresentationSeed());
+    void Haptics.selectionAsync();
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
@@ -361,15 +407,30 @@ export function SearchResultList() {
         ref={listRef}
         data={showGridSkeleton ? [] : displayedData}
         numColumns={3}
-        extraData={videoPreview.activePreviewReviewId}
+        extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
+          ":"
+        )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
         keyExtractor={(item) => item.id}
-        drawDistance={1800}
-        getItemType={() => "search-review-tile"}
-        maxItemsInRecyclePool={30}
+        maintainVisibleContentPosition={{ disabled: true }}
+        drawDistance={900}
+        getItemType={getReviewTileItemType}
+        maxItemsInRecyclePool={18}
         viewabilityConfig={videoPreview.viewabilityConfig}
         onViewableItemsChanged={videoPreview.onViewableItemsChanged}
+        onScroll={(event) => {
+          const nextOffset = Math.max(0, event.nativeEvent.contentOffset.y);
+          scrollMotion?.reportScrollOffset(nextOffset);
+          const previousOffset = scrollOffsetRef.current;
+          if (nextOffset > previousOffset) {
+            videoPreview.updatePrewarmDirection("forward");
+          } else if (nextOffset < previousOffset) {
+            videoPreview.updatePrewarmDirection("backward");
+          }
+          scrollOffsetRef.current = nextOffset;
+        }}
+        scrollEventThrottle={32}
         ListHeaderComponent={
-          <View style={styles.headerWrap}>
+          <View style={[styles.headerWrap, { paddingTop: insets.top + 8 }]}>
             <View style={styles.searchRow}>
               <View style={{ flex: 1 }}>
                 <SearchField
@@ -377,7 +438,8 @@ export function SearchResultList() {
                   onChangeText={(value) => {
                     setQuery(value);
                   }}
-                  onClear={() => setQuery("")}
+                  onClear={clearSearch}
+                  onSubmitEditing={submitSearch}
                   placeholder="검색"
                   returnKeyType="search"
                   loading={searchInFlight}
@@ -398,13 +460,29 @@ export function SearchResultList() {
                 }}
               />
             </View>
+            {fallbackNotice && displayedData.length ? (
+              <View
+                accessibilityRole="text"
+                style={[
+                  styles.fallbackNotice,
+                  { backgroundColor: theme.semantic.color.surfaceMuted }
+                ]}
+              >
+                <ShoplyText variant="labelLg">관련 결과</ShoplyText>
+                <ShoplyText variant="caption" color="textMuted">
+                  {fallbackNotice}
+                </ShoplyText>
+              </View>
+            ) : null}
           </View>
         }
         renderItem={({ item, index }) => (
           <ReviewTile
             review={item}
             columns={3}
-            videoPreviewActive={videoPreview.activePreviewReviewId === item.id}
+            viewerUserId={user?.id}
+            videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
+            videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
             onPress={() => openReviewDetail(item.id, index)}
           />
         )}
@@ -414,20 +492,15 @@ export function SearchResultList() {
           pullRefreshSawFetchRef.current = false;
           setPullRefreshing(true);
           setSearchInputLoading(false);
-          videoPreview.pausePreview();
-          setRefreshSeed(createFeedRefreshSeed());
+          setRefreshSeed(createSearchPresentationSeed());
           void Haptics.selectionAsync();
         }}
-        onScrollBeginDrag={videoPreview.pausePreview}
-        onMomentumScrollBegin={videoPreview.pausePreview}
-        onScrollEndDrag={videoPreview.resumePreview}
-        onMomentumScrollEnd={videoPreview.resumePreview}
         onEndReached={() => {
           if (searchQuery.hasNextPage && !searchQuery.isFetchingNextPage) {
             void searchQuery.fetchNextPage();
           }
         }}
-        onEndReachedThreshold={1.25}
+        onEndReachedThreshold={2.25}
         scrollIndicatorInsets={{ bottom: 108 }}
         ListEmptyComponent={
           showGridSkeleton || (isFetching && !displayedData.length) ? (
@@ -443,14 +516,28 @@ export function SearchResultList() {
             />
           ) : hasActiveSearch ? (
             <SearchStatePanel
-              title="검색 결과가 없어요"
+              title={terminalFallbackAction ? "가까운 리뷰도 아직 없어요" : "검색 결과가 없어요"}
               body={
-                query.trim()
-                  ? `"${query.trim()}"에 맞는 리뷰가 아직 없어요.`
-                  : "선택한 조건에 맞는 리뷰가 아직 없어요."
+                terminalFallbackAction
+                  ? `"${submittedQuery.trim()}"에 맞는 리뷰는 없지만 관련 카테고리를 둘러볼 수 있어요.`
+                  : submittedQuery.trim()
+                    ? `"${submittedQuery.trim()}"에 맞는 리뷰가 아직 없어요.`
+                    : "선택한 조건에 맞는 리뷰가 아직 없어요."
               }
-              actionLabel={activeFilterCount ? "필터 초기화" : undefined}
-              onAction={activeFilterCount ? resetFilters : undefined}
+              actionLabel={
+                activeFilterCount
+                  ? "필터 초기화"
+                  : terminalFallbackAction?.categoryId
+                    ? terminalFallbackAction.label
+                    : undefined
+              }
+              onAction={
+                activeFilterCount
+                  ? resetFilters
+                  : terminalFallbackAction?.categoryId
+                    ? openFallbackCategory
+                    : undefined
+              }
             />
           ) : (
             <SearchStatePanel
@@ -624,8 +711,16 @@ export function SearchResultList() {
   );
 }
 
-function createFeedRefreshSeed() {
+function createSearchPresentationSeed() {
   return `search-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function fallbackNoticeText(displayLabel: string | null | undefined, submittedQuery: string) {
+  const label = displayLabel?.trim() || "가까운 카테고리의 결과";
+  const query = submittedQuery.trim();
+  return query
+    ? `"${query}"와 정확히 일치하는 리뷰가 없어 ${label}를 보여드려요.`
+    : `${label}를 보여드려요.`;
 }
 
 function cloneFilterValues(values: CatalogFilterValueMap): CatalogFilterValueMap {
@@ -745,6 +840,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexDirection: "row",
     gap: 10
+  },
+  fallbackNotice: {
+    borderRadius: 12,
+    gap: 2,
+    paddingHorizontal: 12,
+    paddingVertical: 10
   },
   categoryGrid: {
     flexDirection: "row",

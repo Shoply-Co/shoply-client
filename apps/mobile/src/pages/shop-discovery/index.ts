@@ -1,1 +1,0 @@
-export { ShopDiscoveryPage } from "./ui";

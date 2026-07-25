@@ -4,8 +4,8 @@ import * as WebBrowser from "expo-web-browser";
 import { router } from "expo-router";
 import { ReactNode, useEffect, useState } from "react";
 import {
-  ActivityIndicator,
   Alert,
+  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -14,13 +14,20 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import Svg, { Path } from "react-native-svg";
+import Animated, {
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+  withTiming
+} from "react-native-reanimated";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import type { ShoplyTheme } from "@shoply/design-system";
 import { env } from "@/app/config/env";
 import { useSession } from "@/app/providers/session-provider";
 import type { AuthCompletionResult } from "@/app/providers/session-provider";
 import { ApiError, userFacingErrorMessage } from "@/shared/api/errors";
-import { ShoplyBagMark } from "@/shared/ui/brand";
+import { ShoplyWordmark } from "@/shared/ui/brand";
 
 type BrowserOAuthProvider = "google" | "kakao";
 type DirectOAuthProvider = "apple";
@@ -28,22 +35,22 @@ type LoginProvider = BrowserOAuthProvider | DirectOAuthProvider;
 
 export function LoginPage() {
   const theme = useShoplyTheme();
-  const { user, completeOAuth, completeOAuthHandoff, reactivateDeactivatedAccount } = useSession();
+  const {
+    user,
+    policyStateLoaded,
+    completeOAuth,
+    completeOAuthHandoff,
+    reactivateDeactivatedAccount
+  } = useSession();
   const [loadingProvider, setLoadingProvider] = useState<LoginProvider | null>(null);
   const visibleProviders: LoginProvider[] =
     Platform.OS === "ios" ? ["kakao", "apple", "google"] : ["kakao", "google"];
-  const transitioning = Boolean(user || loadingProvider);
+  const interactionLocked = Boolean(user || loadingProvider);
 
   useEffect(() => {
-    if (!user) return;
-    const timer = setTimeout(() => {
-      router.replace("/");
-    }, theme.semantic.motion.quick);
-
-    return () => {
-      clearTimeout(timer);
-    };
-  }, [theme.semantic.motion.quick, user]);
+    if (!user || !policyStateLoaded) return;
+    router.replace("/");
+  }, [policyStateLoaded, user]);
 
   const startOAuth = async (provider: LoginProvider) => {
     if (provider === "kakao" || provider === "google") {
@@ -163,47 +170,29 @@ export function LoginPage() {
   return (
     <SafeAreaView
       style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
+      edges={["top", "bottom"]}
     >
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
         <View style={styles.hero}>
-          <View style={styles.heroMark}>
-            <ShoplyBagMark size={96} />
-          </View>
+          <ShoplyWordmark accessibilityLabel="Shoply" width={176} />
         </View>
 
-        <View style={styles.socialStack}>
-          {visibleProviders.map((provider) => (
-            <ProviderButton
-              key={provider}
-              provider={provider}
-              loading={loadingProvider === provider}
-              onPress={() => {
-                void startOAuth(provider);
-              }}
-            />
-          ))}
+        <View style={styles.loginSection}>
+          <View style={styles.socialStack}>
+            {visibleProviders.map((provider) => (
+              <ProviderButton
+                key={provider}
+                provider={provider}
+                loading={loadingProvider === provider}
+                disabled={interactionLocked}
+                onPress={() => {
+                  void startOAuth(provider);
+                }}
+              />
+            ))}
+          </View>
         </View>
       </ScrollView>
-
-      {transitioning ? (
-        <View
-          accessibilityLabel="로그인 처리 중"
-          accessibilityLiveRegion="polite"
-          pointerEvents="auto"
-          style={[styles.loadingDim, { backgroundColor: theme.semantic.color.mediaScrimStrong }]}
-        >
-          <View
-            style={[
-              styles.loadingIndicator,
-              { backgroundColor: theme.semantic.color.surfaceElevated },
-              theme.semantic.shadow.overlay
-            ]}
-          >
-            <ActivityIndicator color={theme.semantic.color.primary} />
-          </View>
-        </View>
-      ) : null}
     </SafeAreaView>
   );
 }
@@ -238,13 +227,20 @@ function parseOAuthCallbackUrl(url: string) {
 function ProviderButton({
   provider,
   loading,
+  disabled,
   onPress
 }: {
   provider: LoginProvider;
   loading: boolean;
+  disabled: boolean;
   onPress: () => void;
 }) {
   const theme = useShoplyTheme();
+  const reduceMotion = useReducedMotion();
+  const scale = useSharedValue(1);
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }]
+  }));
   const spec = providerButtonSpec(provider, theme);
   const available =
     provider === "kakao"
@@ -254,27 +250,41 @@ function ProviderButton({
         : Platform.OS === "ios";
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={spec.label}
-      onPress={onPress}
-      disabled={loading || !available}
-      style={({ pressed }) => [
-        styles.providerButton,
-        {
-          backgroundColor: spec.background,
-          borderColor: spec.borderColor ?? spec.background,
-          borderWidth: spec.borderWidth ?? 1,
-          opacity: loading ? 0.62 : pressed ? 0.86 : 1
-        }
-      ]}
-    >
-      <View style={styles.iconSlot}>{spec.icon}</View>
-      <ShoplyText variant="labelLg" style={[styles.providerLabel, { color: spec.textColor }]}>
-        {spec.label}
-      </ShoplyText>
-      <View style={styles.iconSlot} />
-    </Pressable>
+    <Animated.View style={animatedStyle}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={spec.label}
+        accessibilityState={{ busy: loading, disabled: disabled || !available }}
+        onPress={() => {
+          void Haptics.selectionAsync();
+          onPress();
+        }}
+        onPressIn={() => {
+          scale.value = reduceMotion ? 1 : withTiming(0.97, { duration: 90 });
+        }}
+        onPressOut={() => {
+          scale.value = reduceMotion ? 1 : withSpring(1, { damping: 14, stiffness: 240 });
+        }}
+        disabled={disabled || !available}
+        style={({ pressed }) => [
+          styles.providerButton,
+          {
+            backgroundColor: spec.background,
+            borderColor: spec.borderColor ?? spec.background,
+            borderWidth: spec.borderWidth ?? 1,
+            opacity: disabled && !loading ? 0.56 : pressed ? 0.86 : 1
+          }
+        ]}
+      >
+        <View style={styles.iconSlot}>
+          {loading ? <ActivityIndicator size="small" color={spec.textColor} /> : spec.icon}
+        </View>
+        <ShoplyText variant="labelLg" style={[styles.providerLabel, { color: spec.textColor }]}>
+          {spec.label}
+        </ShoplyText>
+        <View style={styles.iconSlot} />
+      </Pressable>
+    </Animated.View>
   );
 }
 
@@ -297,27 +307,29 @@ function providerButtonSpec(
 } {
   if (provider === "kakao") {
     return {
-      label: "카카오 로그인",
+      label: "카카오로 계속하기",
       icon: <KakaoLogo />,
       background: "#FEE500",
       textColor: "rgba(0, 0, 0, 0.85)"
     };
   }
   if (provider === "apple") {
+    const darkMode = theme.semantic.mode === "dark";
     return {
       label: "Apple로 로그인",
-      icon: <AppleLogo color="white" />,
-      background: "#000000",
-      textColor: "#FFFFFF"
+      icon: <AppleLogo color={darkMode ? "#000000" : "#FFFFFF"} />,
+      background: darkMode ? "#FFFFFF" : "#000000",
+      textColor: darkMode ? "#000000" : "#FFFFFF",
+      borderColor: darkMode ? "#FFFFFF" : "#000000"
     };
   }
   return {
-    label: "Google로 로그인",
+    label: "Google로 계속하기",
     icon: <GoogleLogo />,
     background: theme.semantic.color.surface,
     textColor: theme.semantic.color.text,
     borderColor: theme.semantic.color.borderStrong,
-    borderWidth: StyleSheet.hairlineWidth
+    borderWidth: 1
   };
 }
 
@@ -369,22 +381,18 @@ function AppleLogo({ color }: { color: string }) {
 const styles = StyleSheet.create({
   content: {
     flexGrow: 1,
-    gap: 10,
-    justifyContent: "center",
-    padding: 16,
-    paddingTop: 36,
-    paddingBottom: 72
+    justifyContent: "space-between",
+    paddingBottom: 18,
+    paddingHorizontal: 20,
+    paddingTop: 48
   },
   hero: {
     alignItems: "center",
-    paddingHorizontal: 20,
-    paddingBottom: 8
+    paddingHorizontal: 12,
+    paddingTop: 52
   },
-  heroMark: {
-    alignItems: "center",
-    height: 104,
-    justifyContent: "center",
-    width: 104
+  loginSection: {
+    paddingTop: 72
   },
   socialStack: {
     gap: 10
@@ -394,7 +402,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     flexDirection: "row",
     gap: 10,
-    height: 48,
+    minHeight: 56,
     justifyContent: "space-between",
     paddingHorizontal: 16
   },
@@ -407,21 +415,5 @@ const styles = StyleSheet.create({
     height: 24,
     justifyContent: "center",
     width: 24
-  },
-  loadingDim: {
-    alignItems: "center",
-    bottom: 0,
-    justifyContent: "center",
-    left: 0,
-    position: "absolute",
-    right: 0,
-    top: 0
-  },
-  loadingIndicator: {
-    alignItems: "center",
-    borderRadius: 16,
-    height: 64,
-    justifyContent: "center",
-    width: 64
   }
 });

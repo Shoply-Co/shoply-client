@@ -1,6 +1,7 @@
 import type { ReviewSummary } from "./types";
+import { uniqueReviewsById } from "../lib/unique-reviews";
 
-export type ReviewDetailFeedSurface = "home" | "search";
+export type ReviewDetailFeedSurface = "home" | "search" | "profile";
 
 export interface ReviewDetailFeedSearchFilters {
   query: string;
@@ -25,6 +26,10 @@ export interface ReviewDetailFeedContext {
     filters: ReviewDetailFeedSearchFilters;
     refreshSeed?: string;
   };
+  profile?: {
+    userId: string;
+  };
+  autoPlayVideo?: boolean;
   createdAt: number;
 }
 
@@ -40,7 +45,7 @@ export function setReviewDetailFeedContext(
   currentContext = {
     ...context,
     initialIndex: Math.max(0, context.initialIndex),
-    reviews: uniqueReviews(context.reviews),
+    reviews: uniqueReviewsById(context.reviews),
     createdAt: Date.now()
   };
   return currentContext.key;
@@ -55,13 +60,4 @@ export function getReviewDetailFeedContext(key?: string | string[] | null) {
     return null;
   }
   return currentContext;
-}
-
-function uniqueReviews(reviews: ReviewSummary[]) {
-  const seen = new Set<string>();
-  return reviews.filter((review) => {
-    if (seen.has(review.id)) return false;
-    seen.add(review.id);
-    return true;
-  });
 }

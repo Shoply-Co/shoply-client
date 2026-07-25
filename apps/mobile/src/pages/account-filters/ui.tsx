@@ -1,11 +1,10 @@
 import * as Haptics from "expo-haptics";
 import { useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
-import { ArrowLeft, SlidersHorizontal } from "lucide-react-native";
+import { SlidersHorizontal } from "lucide-react-native";
 import { ReactNode, useEffect, useMemo, useState } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Alert, ScrollView, StyleSheet, View } from "react-native";
 import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { Button, Chip, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
 import { useSession } from "@/app/providers/session-provider";
 import { useCategoryFilters, useReviewCategoryTree, type CategoryOption } from "@/entities/catalog";
@@ -20,7 +19,7 @@ import {
   catalogFilterValuesToPayload,
   type CatalogFilterValueMap
 } from "@/features/catalog-filter-input";
-import { goBackOrReplace } from "@/shared/lib/navigation";
+import { TextBackButton } from "@/shared/ui/text-back-button";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
 
 export function AccountFiltersPage() {
@@ -144,7 +143,22 @@ function AccountFiltersForm() {
 
   return (
     <View style={styles.form}>
-      <View style={[styles.notice, { backgroundColor: theme.semantic.color.surfaceMuted }]}>
+      <View style={styles.pageLead}>
+        <ShoplyText variant="titleMd">내 기준으로 더 빠르게</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          자주 보는 카테고리의 조건을 저장해두면 검색과 추천에서 다시 사용할 수 있어요.
+        </ShoplyText>
+      </View>
+
+      <View
+        style={[
+          styles.notice,
+          {
+            backgroundColor: theme.semantic.color.surfaceMuted,
+            borderLeftColor: theme.semantic.color.primary
+          }
+        ]}
+      >
         <SlidersHorizontal size={18} color={theme.semantic.color.primary} />
         <ShoplyText variant="caption" color="textMuted" style={{ flex: 1 }}>
           공통 필터는 모든 중분류에서 함께 쓰고, 상세 필터만 선택한 중분류에 맞게 바뀝니다.
@@ -251,43 +265,24 @@ function AccountFiltersFrame({ children }: { children: ReactNode }) {
   });
 
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
+        <View style={styles.topBar}>
+          <TextBackButton />
+          <View style={{ flex: 1 }}>
+            <ShoplyText variant="titleLg">맞춤 필터 설정</ShoplyText>
+          </View>
+        </View>
+      </AdaptiveStickyHeader>
       <Animated.ScrollView
         contentContainerStyle={styles.content}
         onScroll={onScroll}
         scrollEventThrottle={16}
         showsVerticalScrollIndicator={false}
-        stickyHeaderIndices={[0]}
       >
-        <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
-          <View style={styles.topBar}>
-            <TextBackButton />
-            <View style={{ flex: 1 }}>
-              <ShoplyText variant="titleLg">맞춤 필터 설정</ShoplyText>
-            </View>
-          </View>
-        </AdaptiveStickyHeader>
         {children}
       </Animated.ScrollView>
-    </SafeAreaView>
-  );
-}
-
-function TextBackButton() {
-  const theme = useShoplyTheme();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="뒤로 가기"
-      hitSlop={10}
-      onPress={() => goBackOrReplace()}
-      style={({ pressed }) => [styles.iconBackButton, { opacity: pressed ? 0.68 : 1 }]}
-    >
-      <ArrowLeft size={22} color={theme.semantic.color.text} />
-    </Pressable>
+    </View>
   );
 }
 
@@ -379,18 +374,17 @@ const styles = StyleSheet.create({
   loadingStatus: {
     minHeight: 18
   },
-  iconBackButton: {
-    alignItems: "center",
-    height: 44,
-    justifyContent: "center",
-    width: 44
-  },
   notice: {
     alignItems: "center",
-    borderRadius: 10,
+    borderLeftWidth: 4,
+    borderRadius: 12,
     flexDirection: "row",
     gap: 10,
     padding: 12
+  },
+  pageLead: {
+    gap: 4,
+    paddingBottom: 2
   },
   section: {
     gap: 10
@@ -412,11 +406,10 @@ const styles = StyleSheet.create({
   topBar: {
     alignItems: "center",
     flexDirection: "row",
-    gap: 10
+    gap: 6
   },
   stickyHeader: {
-    marginHorizontal: -16,
-    paddingHorizontal: 16,
+    paddingHorizontal: 8,
     paddingVertical: 4
   }
 });

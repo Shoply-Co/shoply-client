@@ -5,10 +5,16 @@ import type {
   MerchantSite,
   Product,
   ProductOffer,
-  ReviewDetail,
+  ProductOfferResolveRequest,
+  ReviewCreateRequest,
   ReviewLink,
-  ReviewMedia
+  ReviewLinkCreateRequest,
+  ReviewMedia,
+  ReviewMediaCreateRequest,
+  ReviewMediaUpload,
+  ReviewMutationResult
 } from "@/shared/api/generated/shoply";
+import { uploadMultipartFile } from "@/shared/api/multipart-file";
 
 export interface DraftDirectPurchaseLink {
   id: string;
@@ -21,6 +27,7 @@ export interface DraftDirectPurchaseLink {
   widthRatio: number;
   heightRatio: number;
   assetUri?: string;
+  assetFile?: Blob | null;
   assetFileName?: string | null;
   assetMimeType?: string | null;
   visualVariant?:
@@ -34,7 +41,10 @@ export interface DraftDirectPurchaseLink {
     | "ribbon"
     | "badge"
     | "pointer"
-    | "spark";
+    | "spark"
+    | "shoply_stamp"
+    | "shoply_ticket"
+    | "shoply_tag";
   emoji?: string;
   textColor?: string;
   textScale?: number;
@@ -48,20 +58,23 @@ export interface CreateReviewInput {
   categoryId: string;
   productId?: string;
   brandId?: string | null;
-  brandIds?: string[];
-  merchantSiteIds?: string[];
-  title?: string;
+  brandIds: string[];
+  merchantSiteIds: string[];
   body?: string;
-  purchasePrice?: number;
-  disclosureState: string;
+  purchasePrice: number;
+  disclosureState: ReviewCreateRequest["disclosureState"];
 }
 
 export interface DraftMediaInput {
   uri: string;
+  file?: Blob | null;
   mediaType: "image" | "video";
   fileName?: string | null;
   mimeType?: string | null;
+  width?: number | null;
+  height?: number | null;
   durationMs?: number | null;
+  trimStartMs?: number | null;
   trimDurationMs?: number | null;
   mutedByDefault?: boolean;
   sortOrder?: number;
@@ -69,6 +82,7 @@ export interface DraftMediaInput {
 
 export interface DraftPurchaseProofInput {
   uri: string;
+  file?: Blob | null;
   fileName?: string | null;
   mimeType?: string | null;
   proofType?: "receipt";
@@ -79,23 +93,15 @@ export interface DraftPurchaseProofInput {
 
 type ReviewLinkInputMethod = "button" | "media_sticker" | "direct_url";
 
-interface ReviewMediaUploadResult {
-  storageKey: string;
-  publicUrl?: string | null;
-  thumbnailKey?: string | null;
-  width?: number | null;
-  height?: number | null;
-  durationMs?: number | null;
-  variantsPayload?: unknown;
-}
-
 export async function uploadReviewStickerImage(input: {
   uri: string;
+  file?: Blob | null;
   fileName?: string | null;
   mimeType?: string | null;
 }) {
   const uploaded = await uploadReviewMedia({
     uri: input.uri,
+    file: input.file,
     mediaType: "image",
     fileName: input.fileName ?? "review-link-sticker.jpg",
     mimeType: input.mimeType ?? "image/jpeg"
@@ -108,14 +114,6 @@ export async function uploadReviewStickerImage(input: {
   return uploaded.publicUrl;
 }
 
-interface PurchaseProofUploadResult {
-  storageKey: string;
-  publicUrl?: string;
-  thumbnailKey?: string | null;
-  sha256?: string;
-  originalSha256?: string;
-}
-
 export interface ResolveProductInput {
   productName: string;
   brandId?: string;
@@ -126,25 +124,37 @@ export interface ResolveProductInput {
 export interface ResolveDirectPurchaseOfferInput {
   productId: string;
   productName: string;
-  merchantName?: string;
   link: DraftDirectPurchaseLink;
   price?: number;
 }
 
 export async function createReviewDraft(input: CreateReviewInput) {
-  return apiRequest<ReviewDetail>("/reviews", {
+  const brandIds = uniqueNonEmptyIds(input.brandIds);
+  const merchantSiteIds = uniqueNonEmptyIds(input.merchantSiteIds);
+  if (brandIds.length === 0) {
+    throw new Error("브랜드를 하나 이상 선택해주세요.");
+  }
+  if (merchantSiteIds.length === 0) {
+    throw new Error("구매처를 하나 이상 선택해주세요.");
+  }
+  if (!Number.isFinite(input.purchasePrice) || input.purchasePrice <= 0) {
+    throw new Error("구매금액을 확인해주세요.");
+  }
+
+  const request: ReviewCreateRequest = {
+    productId: input.productId,
+    brandId: input.brandId ?? brandIds[0],
+    brandIds,
+    merchantSiteIds,
+    categoryId: input.categoryId,
+    body: input.body ?? "",
+    purchasePrice: input.purchasePrice,
+    disclosureState: input.disclosureState
+  };
+
+  return apiRequest<ReviewMutationResult>("/reviews", {
     method: "POST",
-    body: JSON.stringify({
-      productId: input.productId,
-      brandId: input.brandId,
-      brandIds: input.brandIds ?? [],
-      merchantSiteIds: input.merchantSiteIds ?? [],
-      categoryId: input.categoryId,
-      title: input.title,
-      body: input.body ?? "",
-      purchasePrice: input.purchasePrice,
-      disclosureState: input.disclosureState
-    })
+    body: JSON.stringify(request)
   });
 }
 
@@ -161,23 +171,38 @@ export async function resolveReviewProduct(input: ResolveProductInput) {
 }
 
 export async function resolveDirectPurchaseOffer(input: ResolveDirectPurchaseOfferInput) {
+  const request: ProductOfferResolveRequest = {
+    productId: input.productId,
+    offerType: "external_link",
+    title: input.productName,
+    merchantSiteId: input.link.merchantSiteId,
+    price: input.price,
+    currency: "KRW",
+    originalUrl: input.link.url,
+    destinationType: "external_url"
+  };
+
   return apiRequest<{ offer: ProductOffer; destination: CommerceDestination }>(
     "/product-offers/resolve",
     {
       method: "POST",
-      body: JSON.stringify({
-        productId: input.productId,
-        offerType: "external_link",
-        title: input.productName,
-        merchantName: input.merchantName ?? input.link.merchantName,
-        merchantSiteId: input.link.merchantSiteId,
-        price: input.price,
-        currency: "KRW",
-        originalUrl: input.link.url,
-        destinationType: "external_url"
-      })
+      body: JSON.stringify(request)
     }
   );
+}
+
+export function createDeduplicatedDirectPurchaseOfferResolver() {
+  const pendingByUrl = new Map<string, ReturnType<typeof resolveDirectPurchaseOffer>>();
+
+  return (input: ResolveDirectPurchaseOfferInput) => {
+    const key = input.link.url.trim();
+    const pending = pendingByUrl.get(key);
+    if (pending) return pending;
+
+    const next = resolveDirectPurchaseOffer(input);
+    pendingByUrl.set(key, next);
+    return next;
+  };
 }
 
 export function resolveBrandIdentity(name: string, createNew = false) {
@@ -207,47 +232,43 @@ export async function attachReviewMedia(reviewId: string, media: DraftMediaInput
       ? uploaded.variantsPayload
       : {};
 
+  const request: ReviewMediaCreateRequest = {
+    mediaType: media.mediaType,
+    storageKey: uploaded.storageKey,
+    thumbnailKey: uploaded.thumbnailKey ?? undefined,
+    variantsPayload: {
+      ...uploadedVariantsPayload,
+      playback: {
+        mutedByDefault: media.mediaType === "video" ? media.mutedByDefault !== false : true
+      }
+    },
+    width: uploaded.width ?? media.width ?? undefined,
+    height: uploaded.height ?? media.height ?? undefined,
+    durationMs: uploaded.durationMs ?? media.durationMs ?? undefined,
+    sortOrder: media.sortOrder ?? 0,
+    status: "ready"
+  };
+
   return apiRequest<ReviewMedia>(`/reviews/${reviewId}/media`, {
     method: "POST",
-    body: JSON.stringify({
-      mediaType: media.mediaType,
-      storageKey: uploaded.storageKey,
-      thumbnailKey: uploaded.thumbnailKey ?? undefined,
-      variantsPayload: {
-        ...uploadedVariantsPayload,
-        playback: {
-          mutedByDefault: media.mediaType === "video" ? media.mutedByDefault !== false : true
-        }
-      },
-      width: uploaded.width ?? undefined,
-      height: uploaded.height ?? undefined,
-      durationMs: uploaded.durationMs ?? media.durationMs ?? undefined,
-      sortOrder: media.sortOrder ?? 0,
-      status: "ready"
-    })
+    body: JSON.stringify(request)
   });
 }
 
 async function uploadReviewMedia(media: DraftMediaInput) {
   const fileName = media.fileName ?? defaultMediaFileName(media.mediaType);
-  const formData = new FormData();
-  formData.append("mediaType", media.mediaType);
-  formData.append("fileName", fileName);
-  if (media.durationMs && media.durationMs > 0) {
-    formData.append("durationMs", String(Math.round(media.durationMs)));
-  }
-  if (media.trimDurationMs && media.trimDurationMs > 0) {
-    formData.append("trimDurationMs", String(Math.round(media.trimDurationMs)));
-  }
-  formData.append("file", {
+  return uploadMultipartFile<ReviewMediaUpload>("/uploads/review-media", {
     uri: media.uri,
-    name: fileName,
-    type: media.mimeType ?? defaultMediaMimeType(media.mediaType)
-  } as unknown as Blob);
-
-  return apiRequest<ReviewMediaUploadResult>("/uploads/review-media", {
-    method: "POST",
-    body: formData as RequestInit["body"]
+    file: media.file,
+    fileName,
+    mimeType: media.mimeType ?? defaultMediaMimeType(media.mediaType),
+    fields: {
+      mediaType: media.mediaType,
+      fileName,
+      durationMs: positiveRoundedValue(media.durationMs),
+      trimDurationMs: positiveRoundedValue(media.trimDurationMs),
+      trimStartMs: nonNegativeRoundedValue(media.trimStartMs)
+    }
   });
 }
 
@@ -270,18 +291,15 @@ export async function attachPurchaseProof(reviewId: string, proof: DraftPurchase
 
 async function uploadPurchaseProofImage(proof: DraftPurchaseProofInput) {
   const fileName = proof.fileName ?? "purchase-receipt.jpg";
-  const formData = new FormData();
-  formData.append("proofType", proof.proofType ?? "receipt");
-  formData.append("fileName", fileName);
-  formData.append("file", {
+  return uploadMultipartFile<ReviewMediaUpload>("/uploads/purchase-proofs", {
     uri: proof.uri,
-    name: fileName,
-    type: proof.mimeType ?? "image/jpeg"
-  } as unknown as Blob);
-
-  return apiRequest<PurchaseProofUploadResult>("/uploads/purchase-proofs", {
-    method: "POST",
-    body: formData as RequestInit["body"]
+    file: proof.file,
+    fileName,
+    mimeType: proof.mimeType ?? "image/jpeg",
+    fields: {
+      proofType: proof.proofType ?? "receipt",
+      fileName
+    }
   });
 }
 
@@ -291,6 +309,18 @@ function defaultMediaFileName(mediaType: DraftMediaInput["mediaType"]) {
 
 function defaultMediaMimeType(mediaType: DraftMediaInput["mediaType"]) {
   return mediaType === "video" ? "video/mp4" : "image/jpeg";
+}
+
+function positiveRoundedValue(value?: number | null) {
+  return value && value > 0 ? Math.round(value) : undefined;
+}
+
+function nonNegativeRoundedValue(value?: number | null) {
+  return value !== undefined && value !== null && value >= 0 ? Math.round(value) : undefined;
+}
+
+function uniqueNonEmptyIds(values: string[]) {
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
 export async function addDirectPurchaseLink(
@@ -310,32 +340,33 @@ export async function addDirectPurchaseLink(
   const inputMethod =
     options.inputMethod ?? (link.stickerType === "button" ? "button" : "media_sticker");
   const includePlacement = options.includePlacement ?? inputMethod !== "direct_url";
+  const request: ReviewLinkCreateRequest = {
+    productId: refs.productId,
+    productOfferId: refs.productOfferId,
+    commerceDestinationId: refs.commerceDestinationId,
+    mediaId: includePlacement ? refs.mediaId : undefined,
+    originalUrl: link.url,
+    inputMethod,
+    label: link.label,
+    stickerType: link.stickerType,
+    visualVariant: link.visualVariant,
+    emoji: link.emoji,
+    assetUrl: link.assetUrl ?? undefined,
+    destinationType: "external_url",
+    xRatio: includePlacement ? link.xRatio : undefined,
+    yRatio: includePlacement ? link.yRatio : undefined,
+    widthRatio: includePlacement ? link.widthRatio : undefined,
+    heightRatio: includePlacement ? link.heightRatio : undefined
+  };
 
   return apiRequest<ReviewLink>(`/reviews/${reviewId}/links`, {
     method: "POST",
-    body: JSON.stringify({
-      productId: refs.productId,
-      productOfferId: refs.productOfferId,
-      commerceDestinationId: refs.commerceDestinationId,
-      mediaId: includePlacement ? refs.mediaId : undefined,
-      originalUrl: link.url,
-      inputMethod,
-      label: link.label,
-      stickerType: link.stickerType,
-      visualVariant: link.visualVariant,
-      emoji: link.emoji,
-      assetUrl: link.assetUrl,
-      destinationType: "external_url",
-      xRatio: includePlacement ? link.xRatio : undefined,
-      yRatio: includePlacement ? link.yRatio : undefined,
-      widthRatio: includePlacement ? link.widthRatio : undefined,
-      heightRatio: includePlacement ? link.heightRatio : undefined
-    })
+    body: JSON.stringify(request)
   });
 }
 
 export async function requestReviewPublish(reviewId: string) {
-  return apiRequest<ReviewDetail>(`/reviews/${reviewId}/publish-requests`, {
+  return apiRequest<ReviewMutationResult>(`/reviews/${reviewId}/publish-requests`, {
     method: "POST"
   });
 }

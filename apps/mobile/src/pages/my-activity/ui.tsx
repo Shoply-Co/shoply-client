@@ -1,33 +1,28 @@
 import { FlashList, type FlashListRef } from "@shopify/flash-list";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { router, useLocalSearchParams } from "expo-router";
+import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { ArrowLeft, SlidersHorizontal, X } from "lucide-react-native";
 import type { ReactNode } from "react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { NativeScrollEvent, NativeSyntheticEvent } from "react-native";
 import { Modal, Pressable, StyleSheet, View } from "react-native";
-import { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useSharedValue } from "react-native-reanimated";
 import { Button, Chip, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
 import { useSession } from "@/app/providers/session-provider";
 import {
-  mapApiReviewSummary,
-  mediaReviews,
+  getReviewTileDatasetIdentity,
+  getReviewTileItemType,
   ReviewTile,
-  useReviewTileVideoPreview
+  useMyActivityReviews,
+  useReviewTileVideoPreview,
+  useReviewTileViewabilityRefresh
 } from "@/entities/review";
 import type { ReviewSummary } from "@/entities/review";
-import { apiRequest } from "@/shared/api/client";
 import { goBackOrReplace } from "@/shared/lib/navigation";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
-import type { ReviewSummary as ApiReviewSummary } from "@/shared/api/generated/shoply";
-
-interface PageResult<T> {
-  data: T[];
-  page?: {
-    limit?: number;
-    nextCursor?: string | null;
-  };
-}
+import {
+  resolveActivityScrollDirection,
+  type ActivityScrollDirection
+} from "./lib/scroll-direction";
 
 const activityTabs = [
   { id: "viewed", label: "방문한" },
@@ -54,13 +49,13 @@ type SortOption = (typeof sortOptions)[number]["id"];
 
 export function MyActivityPage() {
   const theme = useShoplyTheme();
+  const screenIsFocused = useIsFocused();
   const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler((event) => {
-    scrollY.value = event.contentOffset.y;
-  });
   const params = useLocalSearchParams<{ type?: string }>();
   const { user } = useSession();
   const listRef = useRef<FlashListRef<ReviewSummary>>(null);
+  const scrollOffsetRef = useRef(0);
+  const reportedScrollDirectionRef = useRef<ActivityScrollDirection | null>(null);
   const [activityType, setActivityType] = useState<ActivityTab>(normalizeActivityType(params.type));
   const [contentScope, setContentScope] = useState<ContentScope>("all");
   const [sortBy, setSortBy] = useState<SortOption>("recent");
@@ -68,7 +63,6 @@ export function MyActivityPage() {
   const [draftActivityType, setDraftActivityType] = useState<ActivityTab>("viewed");
   const [draftContentScope, setDraftContentScope] = useState<ContentScope>("all");
   const [draftSortBy, setDraftSortBy] = useState<SortOption>("recent");
-  const videoPreview = useReviewTileVideoPreview();
   const activeFilterCount =
     Number(activityType !== "viewed") +
     Number(contentScope !== "all") +
@@ -78,18 +72,7 @@ export function MyActivityPage() {
     setActivityType(normalizeActivityType(params.type));
   }, [params.type]);
 
-  const reviewsQuery = useQuery({
-    queryKey: ["users", "me", "activity", "reviews", activityType],
-    enabled: Boolean(user),
-    queryFn: async () => {
-      const response = await apiRequest<
-        PageResult<ApiReviewSummary & { _activityTypes?: string[] }>
-      >(`/users/me/activity/reviews?type=${activityType}&limit=120`, { unwrapEnvelope: false });
-      return mediaReviews(response.data.map((review, index) => mapApiReviewSummary(review, index)));
-    },
-    placeholderData: keepPreviousData,
-    retry: 1
-  });
+  const reviewsQuery = useMyActivityReviews(activityType, Boolean(user));
 
   const reviews = reviewsQuery.data ?? [];
   const showActivitySkeleton =
@@ -105,6 +88,38 @@ export function MyActivityPage() {
         sortBy
       ),
     [contentScope, reviews, sortBy]
+  );
+  const videoPreview = useReviewTileVideoPreview({
+    enabled: screenIsFocused && !filtersOpen,
+    reviews: displayedReviews,
+    prewarmItemCount: 3
+  });
+  const previewDataIdentity = useMemo(
+    () => getReviewTileDatasetIdentity(displayedReviews),
+    [displayedReviews]
+  );
+  useReviewTileViewabilityRefresh(listRef, previewDataIdentity, videoPreview.resetViewableItems);
+  useEffect(() => {
+    reportedScrollDirectionRef.current = null;
+  }, [previewDataIdentity]);
+  const updatePrewarmDirection = videoPreview.updatePrewarmDirection;
+  const onScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const rawOffset = event.nativeEvent.contentOffset.y;
+      const nextOffset = Math.max(0, rawOffset);
+      const nextDirection = resolveActivityScrollDirection(
+        scrollOffsetRef.current,
+        nextOffset,
+        reportedScrollDirectionRef.current
+      );
+      if (nextDirection) {
+        reportedScrollDirectionRef.current = nextDirection;
+        updatePrewarmDirection(nextDirection);
+      }
+      scrollOffsetRef.current = nextOffset;
+      scrollY.value = rawOffset;
+    },
+    [scrollY, updatePrewarmDirection]
   );
 
   const openFilters = () => {
@@ -136,11 +151,8 @@ export function MyActivityPage() {
   }, [activityType]);
 
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
-      <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
         <View style={styles.topBar}>
           <IconButton
             accessibilityLabel="뒤로 가기"
@@ -168,25 +180,28 @@ export function MyActivityPage() {
         ref={listRef}
         data={user && !showActivitySkeleton ? displayedReviews : []}
         numColumns={3}
-        extraData={videoPreview.activePreviewReviewId}
+        extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
+          ":"
+        )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
         keyExtractor={(item) => item.id}
+        getItemType={getReviewTileItemType}
+        maintainVisibleContentPosition={{ disabled: true }}
         viewabilityConfig={videoPreview.viewabilityConfig}
         onViewableItemsChanged={videoPreview.onViewableItemsChanged}
         onScroll={onScroll}
+        scrollEventThrottle={32}
         renderItem={({ item }) => (
           <ReviewTile
             review={item}
             columns={3}
-            videoPreviewActive={videoPreview.activePreviewReviewId === item.id}
+            viewerUserId={user?.id}
+            videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
+            videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
             onPress={() =>
               router.push({ pathname: "/review/[reviewId]", params: { reviewId: item.id } })
             }
           />
         )}
-        onScrollBeginDrag={videoPreview.pausePreview}
-        onMomentumScrollBegin={videoPreview.pausePreview}
-        onScrollEndDrag={videoPreview.resumePreview}
-        onMomentumScrollEnd={videoPreview.resumePreview}
         contentContainerStyle={styles.listContent}
         ListEmptyComponent={
           !user ? (
@@ -276,7 +291,7 @@ export function MyActivityPage() {
           </View>
         </View>
       </Modal>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -359,7 +374,9 @@ function sortReviews(reviews: ReviewSummary[], sortBy: SortOption) {
   if (sortBy === "linkClicks")
     return next.sort((a, b) => (b.linkClicks ?? 0) - (a.linkClicks ?? 0));
   return next.sort(
-    (a, b) => new Date(b.publishedAt ?? 0).getTime() - new Date(a.publishedAt ?? 0).getTime()
+    (a, b) =>
+      new Date(b.activityAt ?? b.publishedAt ?? 0).getTime() -
+      new Date(a.activityAt ?? a.publishedAt ?? 0).getTime()
   );
 }
 

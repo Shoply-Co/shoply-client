@@ -1,6 +1,8 @@
 import { API_BASE_URL } from "@/shared/config/constants";
 import { readAccessToken } from "@/shared/storage/secure-store";
+import { fetch as expoFetch } from "expo/fetch";
 import { createApiErrorFromResponse, createNetworkError } from "./errors";
+import { refreshStoredSession } from "./session-refresh";
 
 export interface ApiEnvelope<T> {
   data: T;
@@ -45,7 +47,12 @@ export async function apiRequestWithResponse<T>(
   return { data: body as T, status: response.status, headers: response.headers };
 }
 
-async function executeApiRequest(path: string, auth: boolean, requestOptions: RequestInit) {
+async function executeApiRequest(
+  path: string,
+  auth: boolean,
+  requestOptions: RequestInit,
+  allowAuthRefresh = true
+) {
   const headers = new Headers(requestOptions.headers);
   const bodyIsFormData = isFormData(requestOptions.body);
   headers.set("Accept", "application/json");
@@ -61,14 +68,21 @@ async function executeApiRequest(path: string, auth: boolean, requestOptions: Re
     if (token) headers.set("Authorization", `Bearer ${token}`);
   }
 
-  let response: Response;
+  let response: Awaited<ReturnType<typeof expoFetch>>;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await expoFetch(`${API_BASE_URL}${path}`, {
       ...requestOptions,
       headers
     });
   } catch (error) {
     throw createNetworkError(error);
+  }
+
+  if (auth && allowAuthRefresh && response.status === 401) {
+    const refreshedSession = await refreshStoredSession();
+    if (refreshedSession) {
+      return executeApiRequest(path, auth, requestOptions, false);
+    }
   }
 
   const contentType = response.headers.get("content-type") ?? "";

@@ -1,8 +1,8 @@
 import type { ErrorEnvelope } from "./generated/shoply";
 
-export const COMMON_ERROR_MESSAGE = "오류가 발생했어요. 잠시 후 다시 시도해주세요.";
+const COMMON_ERROR_MESSAGE = "오류가 발생했어요. 잠시 후 다시 시도해주세요.";
 
-export const BACKEND_ERROR_MESSAGES = {
+const BACKEND_ERROR_MESSAGES = {
   ADMIN_REQUIRED: "관리자 권한이 필요한 요청입니다.",
   APPLE_IDENTITY_TOKEN_INVALID: "Apple 로그인 인증 정보를 확인하지 못했어요. 다시 로그인해주세요.",
   BAD_REQUEST: "요청 정보를 확인해주세요.",
@@ -20,13 +20,16 @@ export const BACKEND_ERROR_MESSAGES = {
   RATE_LIMIT_EXCEEDED: "요청이 너무 많아요. 잠시 후 다시 시도해주세요.",
   REQUEST_FAILED: COMMON_ERROR_MESSAGE,
   RESPONSE_VALIDATION_ERROR: COMMON_ERROR_MESSAGE,
+  REVIEW_REQUIRED_IDENTITIES_MISSING: "브랜드와 구매처를 각각 하나 이상 선택해주세요.",
   REVIEW_OWNER_REQUIRED: "내가 작성한 리뷰만 수정할 수 있어요.",
   SERVICE_UNAVAILABLE: "서비스가 잠시 불안정해요. 잠시 후 다시 시도해주세요.",
   UNAUTHORIZED: "로그인이 필요하거나 세션이 만료됐어요. 다시 로그인해주세요.",
   UNKNOWN_BACKEND_ERROR: COMMON_ERROR_MESSAGE,
   UNPROCESSABLE_ENTITY: "입력한 정보를 다시 확인해주세요.",
   UNSUPPORTED_MEDIA_TYPE: "지원하지 않는 파일 형식입니다. 다른 이미지로 다시 시도해주세요.",
-  VALIDATION_ERROR: "입력한 정보를 다시 확인해주세요."
+  VALIDATION_ERROR: "입력한 정보를 다시 확인해주세요.",
+  VIDEO_TRIM_FAILED: "영상을 처리하지 못했어요. 다른 영상으로 다시 시도해주세요.",
+  VIDEO_TRIM_UNAVAILABLE: "영상 업로드가 잠시 불안정해요. 잠시 후 다시 시도해주세요."
 } as const;
 
 export type BackendErrorCode = keyof typeof BACKEND_ERROR_MESSAGES;

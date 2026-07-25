@@ -26,9 +26,13 @@ export interface ReviewLinkSticker {
     | "ribbon"
     | "badge"
     | "pointer"
-    | "spark";
+    | "spark"
+    | "shoply_stamp"
+    | "shoply_ticket"
+    | "shoply_tag";
   emoji?: string;
   assetUrl?: string | null;
+  status?: "active" | "review_required" | "blocked";
 }
 
 export interface ReviewMediaItem {
@@ -36,6 +40,7 @@ export interface ReviewMediaItem {
   mediaType: "image" | "video";
   url: string;
   previewUrl: string;
+  previewVideoUrl?: string | null;
   thumbnailUrl?: string | null;
   storageUrl?: string | null;
   width?: number | null;
@@ -46,6 +51,7 @@ export interface ReviewMediaItem {
 
 export interface ReviewSummary {
   id: string;
+  status?: import("@/shared/api/generated/shoply").ReviewStatus;
   authorId?: string;
   productId?: string | null;
   brandId?: string | null;
@@ -71,6 +77,13 @@ export interface ReviewSummary {
   hasLinks: boolean;
   stickers: ReviewLinkSticker[];
   publishedAt?: string | null;
+  activityAt?: string | null;
+  recommendation?: {
+    reasonCode: import("@/shared/api/generated/shoply").RecommendationReasonCode;
+    reasonLabel: string;
+    trackingToken: string;
+    rank: number;
+  };
   viewerActivity?: {
     liked?: boolean;
     saved?: boolean;

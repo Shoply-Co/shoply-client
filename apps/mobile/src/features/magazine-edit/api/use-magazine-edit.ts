@@ -4,11 +4,14 @@ import { captureActionEventsQuietly } from "@/features/event-capture";
 import { apiRequest } from "@/shared/api/client";
 import type {
   MagazineIssue,
-  ReorderMagazineItemsRequest,
-  UpdateMagazineRequest,
-  UpsertMagazineDealRequest
+  UpdateMagazineRequest
 } from "@/shared/api/generated/shoply";
-import { deleteMagazineIssue, fillCustomMagazineSlot } from "@/shared/api/generated/shoply";
+import {
+  createMagazineSection,
+  deleteMagazineIssue,
+  fillCustomMagazineSlot,
+  updateMagazineSection
+} from "@/shared/api/generated/shoply";
 
 function syncIssue(queryClient: ReturnType<typeof useQueryClient>, issue: MagazineIssue) {
   queryClient.setQueryData(magazineKeys.issue(issue.id), issue);
@@ -26,6 +29,38 @@ export function useUpdateMagazine() {
         method: "PATCH",
         body: JSON.stringify(patch)
       }),
+    onSuccess: (result) => syncIssue(queryClient, result)
+  });
+}
+
+export function useAddMagazineSection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ issueId, title }: { issueId: string; title?: string }) => {
+      const response = await createMagazineSection(issueId, title ? { title } : {});
+      if (response.status !== 200) throw new Error("magazine_section_create_failed");
+      return response.data.data;
+    },
+    onSuccess: (result) => syncIssue(queryClient, result)
+  });
+}
+
+export function useUpdateMagazineSection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      issueId,
+      sectionId,
+      title
+    }: {
+      issueId: string;
+      sectionId: string;
+      title: string;
+    }) => {
+      const response = await updateMagazineSection(issueId, sectionId, { title });
+      if (response.status !== 200) throw new Error("magazine_section_update_failed");
+      return response.data.data;
+    },
     onSuccess: (result) => syncIssue(queryClient, result)
   });
 }
@@ -68,47 +103,6 @@ export function useFillMagazineSlot() {
       const response = await fillCustomMagazineSlot(issueId, slotId, { reviewId });
       return response.data.data;
     },
-    onSuccess: (result) => syncIssue(queryClient, result)
-  });
-}
-
-export function useUpdateMagazineItems() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      issueId,
-      items
-    }: {
-      issueId: string;
-      items: ReorderMagazineItemsRequest["items"];
-    }) =>
-      apiRequest<MagazineIssue>(`/magazines/${issueId}/items`, {
-        method: "PUT",
-        body: JSON.stringify({ items })
-      }),
-    onSuccess: (result) => syncIssue(queryClient, result)
-  });
-}
-
-export function useUpsertMagazineDeal() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      issueId,
-      dealId,
-      deal
-    }: {
-      issueId: string;
-      dealId?: string;
-      deal: UpsertMagazineDealRequest;
-    }) =>
-      apiRequest<MagazineIssue>(
-        dealId ? `/magazines/${issueId}/deals/${dealId}` : `/magazines/${issueId}/deals`,
-        {
-          method: dealId ? "PUT" : "POST",
-          body: JSON.stringify(deal)
-        }
-      ),
     onSuccess: (result) => syncIssue(queryClient, result)
   });
 }

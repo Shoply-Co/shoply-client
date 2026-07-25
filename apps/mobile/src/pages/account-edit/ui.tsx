@@ -3,7 +3,6 @@ import * as Haptics from "expo-haptics";
 import * as ImagePicker from "expo-image-picker";
 import { useQueryClient } from "@tanstack/react-query";
 import { router } from "expo-router";
-import { ArrowLeft, Camera } from "lucide-react-native";
 import { ReactNode, useState } from "react";
 import {
   Alert,
@@ -16,19 +15,25 @@ import {
   View
 } from "react-native";
 import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { Button, ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import { useSession } from "@/app/providers/session-provider";
 import {
   AccountOverviewSuspenseBoundary,
   accountOverviewQueryKey,
+  isValidProfileNickname,
+  isNicknameConflictError,
+  NICKNAME_CONFLICT_MESSAGE,
+  normalizeProfileNickname,
+  updateMyProfile,
+  userKeys,
   useSuspenseAccountOverview
 } from "@/entities/user";
+import { reviewKeys } from "@/entities/review";
 import { uploadProfileImage, type ProfileImageUploadInput } from "@/features/profile-image-upload";
-import { apiRequest } from "@/shared/api/client";
 import { goBackOrReplace } from "@/shared/lib/navigation";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
-import type { UserProfile } from "@/shared/api/generated/shoply";
+import { ProfileAvatarFallback } from "@/shared/ui/profile-avatar-fallback";
+import { TextBackButton } from "@/shared/ui/text-back-button";
 
 export function AccountEditPage() {
   const { user } = useSession();
@@ -71,7 +76,12 @@ function AccountEditForm() {
     () => account.profile?.profileImageUrl ?? ""
   );
   const [selectedImage, setSelectedImage] = useState<ProfileImageUploadInput | null>(null);
+  const [inputFocused, setInputFocused] = useState(false);
+  const [nicknameConflict, setNicknameConflict] = useState(false);
   const [saving, setSaving] = useState(false);
+  const normalizedNickname = normalizeProfileNickname(nickname);
+  const nicknameLengthReady = isValidProfileNickname(nickname);
+  const nicknameReady = nicknameLengthReady && !nicknameConflict;
 
   const pickProfileImage = async () => {
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -101,13 +111,32 @@ function AccountEditForm() {
     void Haptics.selectionAsync();
   };
 
+  const removeProfileImage = () => {
+    Alert.alert("프로필 이미지 삭제", "저장하면 현재 프로필 이미지가 삭제됩니다.", [
+      { text: "취소", style: "cancel" },
+      {
+        text: "삭제",
+        style: "destructive",
+        onPress: () => {
+          setSelectedImage(null);
+          setProfileImageUrl("");
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+        }
+      }
+    ]);
+  };
+
   const saveProfile = async () => {
     if (!user) {
       router.push("/login");
       return;
     }
-    if (nickname.trim().length < 2) {
-      Alert.alert("닉네임 확인", "닉네임은 2자 이상 입력해주세요.");
+    if (nicknameConflict) {
+      Alert.alert("닉네임 중복", NICKNAME_CONFLICT_MESSAGE);
+      return;
+    }
+    if (!nicknameLengthReady) {
+      Alert.alert("닉네임 확인", "닉네임은 2~30자로 입력해주세요.");
       return;
     }
 
@@ -117,12 +146,9 @@ function AccountEditForm() {
       if (selectedImage && !uploadedImage?.publicUrl) {
         throw new Error("프로필 이미지 업로드 주소를 받지 못했어요.");
       }
-      const updatedProfile = await apiRequest<UserProfile>("/users/me/profile", {
-        method: "PATCH",
-        body: JSON.stringify({
-          nickname: nickname.trim(),
-          profileImageUrl: uploadedImage?.publicUrl ?? (profileImageUrl.trim() || null)
-        })
+      const updatedProfile = await updateMyProfile({
+        nickname: normalizedNickname,
+        profileImageUrl: uploadedImage?.publicUrl ?? (profileImageUrl.trim() || null)
       });
       queryClient.setQueryData(accountOverviewQueryKey, (current: unknown) => {
         if (!current || typeof current !== "object") return current;
@@ -130,18 +156,23 @@ function AccountEditForm() {
       });
       await queryClient.invalidateQueries({ queryKey: accountOverviewQueryKey });
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["profile", "public", user.id] }),
-        queryClient.invalidateQueries({ queryKey: ["profile", "reviews", user.id] }),
-        queryClient.invalidateQueries({ queryKey: ["home", "reviews"] }),
-        queryClient.invalidateQueries({ queryKey: ["search", "reviews"] })
+        queryClient.invalidateQueries({ queryKey: userKeys.publicProfile(user.id) }),
+        queryClient.invalidateQueries({ queryKey: reviewKeys.profile(user.id) }),
+        queryClient.invalidateQueries({ queryKey: reviewKeys.home() }),
+        queryClient.invalidateQueries({ queryKey: reviewKeys.search() })
       ]);
       Alert.alert("저장 완료", "계정정보가 저장됐어요.");
       goBackOrReplace();
     } catch (error) {
-      Alert.alert(
-        "저장 실패",
-        error instanceof Error ? error.message : "잠시 후 다시 시도해주세요."
-      );
+      if (isNicknameConflictError(error)) {
+        setNicknameConflict(true);
+        Alert.alert("닉네임 중복", NICKNAME_CONFLICT_MESSAGE);
+      } else {
+        Alert.alert(
+          "저장 실패",
+          error instanceof Error ? error.message : "잠시 후 다시 시도해주세요."
+        );
+      }
     } finally {
       setSaving(false);
     }
@@ -149,60 +180,121 @@ function AccountEditForm() {
 
   return (
     <>
+      <View style={styles.profileLead}>
+        <View style={styles.profileLeadCopy}>
+          <ShoplyText variant="titleMd">보이는 프로필</ShoplyText>
+          <ShoplyText variant="caption" color="textMuted">
+            닉네임과 사진은 리뷰와 공개 프로필에 함께 표시돼요.
+          </ShoplyText>
+        </View>
+      </View>
+
       <View style={styles.avatarSection}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="프로필 이미지 선택"
-          onPress={pickProfileImage}
-          style={({ pressed }) => [
-            styles.avatarButton,
-            {
-              backgroundColor: theme.semantic.color.surfaceMuted,
-              borderColor: theme.semantic.color.border,
-              opacity: pressed ? 0.86 : 1
-            }
-          ]}
-        >
+        <View style={[styles.avatarStage, { backgroundColor: theme.semantic.color.primarySoft }]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={profileImageUrl ? "프로필 이미지 변경" : "프로필 이미지 선택"}
+            disabled={saving}
+            onPress={pickProfileImage}
+            style={({ pressed }) => [
+              styles.avatarButton,
+              {
+                backgroundColor: theme.semantic.color.surface,
+                borderColor: theme.semantic.color.border,
+                opacity: pressed ? 0.86 : 1,
+                transform: [{ scale: pressed ? 0.985 : 1 }]
+              }
+            ]}
+          >
+            {profileImageUrl ? (
+              <ExpoImage
+                source={{ uri: profileImageUrl }}
+                style={StyleSheet.absoluteFill}
+                contentFit="cover"
+              />
+            ) : (
+              <ProfileAvatarFallback size={40} />
+            )}
+          </Pressable>
+        </View>
+        <View style={styles.avatarActions}>
+          <Button
+            label={profileImageUrl ? "프로필 이미지 변경" : "프로필 이미지 등록"}
+            size="sm"
+            variant="secondary"
+            disabled={saving}
+            onPress={pickProfileImage}
+          />
           {profileImageUrl ? (
-            <ExpoImage
-              source={{ uri: profileImageUrl }}
-              style={StyleSheet.absoluteFill}
-              contentFit="cover"
+            <Button
+              label="프로필 이미지 삭제"
+              size="sm"
+              variant="danger"
+              disabled={saving}
+              onPress={removeProfileImage}
             />
-          ) : (
-            <Camera size={30} color={theme.semantic.color.primary} />
-          )}
-          <View style={[styles.avatarEditBadge, { backgroundColor: theme.semantic.color.primary }]}>
-            <Camera size={14} color={theme.semantic.color.textInverse} />
-          </View>
-        </Pressable>
-        <Button
-          label={profileImageUrl ? "프로필 이미지 변경" : "프로필 이미지 등록"}
-          size="sm"
-          variant="secondary"
-          onPress={pickProfileImage}
-        />
+          ) : null}
+        </View>
       </View>
 
       <View style={styles.fieldGroup}>
-        <ShoplyText variant="labelMd">닉네임</ShoplyText>
+        <View style={styles.fieldHeader}>
+          <ShoplyText variant="labelMd">닉네임</ShoplyText>
+          <ShoplyText variant="caption" color="textMuted">
+            {nickname.length}/30
+          </ShoplyText>
+        </View>
         <TextInput
+          accessibilityLabel="닉네임"
           value={nickname}
-          onChangeText={setNickname}
-          placeholder="닉네임"
+          onChangeText={(value) => {
+            setNickname(value);
+            setNicknameConflict(false);
+          }}
+          onBlur={() => setInputFocused(false)}
+          onFocus={() => setInputFocused(true)}
+          autoCapitalize="none"
+          autoCorrect={false}
+          maxLength={30}
+          placeholder="2~30자로 입력해주세요"
           placeholderTextColor={theme.component.input.placeholder}
+          selectionColor={theme.semantic.color.primary}
           style={[
             styles.input,
             {
               backgroundColor: theme.component.input.background,
-              borderColor: theme.component.input.border,
+              borderColor: nicknameConflict
+                ? theme.semantic.color.dangerFill
+                : inputFocused
+                  ? theme.component.input.focusedBorder
+                  : theme.component.input.border,
               color: theme.component.input.text
             }
           ]}
         />
+        <ShoplyText
+          variant="caption"
+          color={
+            nicknameConflict || (nickname.length > 0 && !nicknameLengthReady)
+              ? "danger"
+              : "textMuted"
+          }
+        >
+          {nicknameConflict
+            ? NICKNAME_CONFLICT_MESSAGE
+            : nickname.length > 0 && !nicknameLengthReady
+              ? "닉네임은 2~30자여야 해요."
+              : "닉네임은 계정마다 하나만 사용할 수 있어요."}
+        </ShoplyText>
       </View>
 
-      <Button label="저장" size="lg" loading={saving} onPress={saveProfile} />
+      <Button
+        label="변경사항 저장"
+        size="lg"
+        loading={saving}
+        disabled={!nicknameReady || saving}
+        onPress={saveProfile}
+      />
     </>
   );
 }
@@ -215,10 +307,13 @@ function AccountEditFrame({ children }: { children: ReactNode }) {
   });
 
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
+        <View style={styles.topBar}>
+          <TextBackButton />
+          <ShoplyText variant="titleLg">계정정보</ShoplyText>
+        </View>
+      </AdaptiveStickyHeader>
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -229,18 +324,11 @@ function AccountEditFrame({ children }: { children: ReactNode }) {
           onScroll={onScroll}
           scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
-          stickyHeaderIndices={[0]}
         >
-          <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
-            <View style={styles.topBar}>
-              <TextBackButton />
-              <ShoplyText variant="titleLg">내 계정정보 설정</ShoplyText>
-            </View>
-          </AdaptiveStickyHeader>
           {children}
         </Animated.ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -280,21 +368,6 @@ function StatePanel({
   );
 }
 
-function TextBackButton() {
-  const theme = useShoplyTheme();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="뒤로 가기"
-      hitSlop={10}
-      onPress={() => goBackOrReplace()}
-      style={({ pressed }) => [styles.iconBackButton, { opacity: pressed ? 0.68 : 1 }]}
-    >
-      <ArrowLeft size={22} color={theme.semantic.color.text} />
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
   avatarButton: {
     alignItems: "center",
@@ -305,15 +378,19 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     width: 112
   },
-  avatarEditBadge: {
+  avatarStage: {
     alignItems: "center",
-    borderRadius: 999,
-    bottom: 8,
-    height: 30,
+    borderRadius: 22,
+    height: 144,
     justifyContent: "center",
-    position: "absolute",
-    right: 8,
-    width: 30
+    width: 144
+  },
+  avatarActions: {
+    alignItems: "center",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+    justifyContent: "center"
   },
   avatarSection: {
     alignItems: "center",
@@ -334,12 +411,27 @@ const styles = StyleSheet.create({
   fieldGroup: {
     gap: 8
   },
+  fieldHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between"
+  },
   input: {
-    borderRadius: 10,
+    borderRadius: 14,
     borderWidth: 1,
-    fontSize: 15,
-    minHeight: 48,
-    paddingHorizontal: 12
+    fontSize: 16,
+    minHeight: 56,
+    paddingHorizontal: 14
+  },
+  profileLead: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 12,
+    paddingBottom: 2
+  },
+  profileLeadCopy: {
+    flex: 1,
+    gap: 2
   },
   statePanel: {
     alignItems: "center",
@@ -350,17 +442,10 @@ const styles = StyleSheet.create({
   topBar: {
     alignItems: "center",
     flexDirection: "row",
-    gap: 10
+    gap: 6
   },
   stickyHeader: {
-    marginHorizontal: -16,
-    paddingHorizontal: 16,
+    paddingHorizontal: 8,
     paddingVertical: 4
-  },
-  iconBackButton: {
-    alignItems: "center",
-    height: 44,
-    justifyContent: "center",
-    width: 44
   }
 });

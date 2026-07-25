@@ -2,6 +2,7 @@ import { Platform } from "react-native";
 import Constants from "expo-constants";
 import { createMMKV } from "react-native-mmkv";
 import { apiRequest } from "@/shared/api/client";
+import { deliverActionBatchWithRecovery } from "../lib/action-batch-recovery";
 
 export type ShoplyActionType =
   | "feed_impression"
@@ -37,6 +38,7 @@ export type ShoplyActionType =
   | "magazine_created"
   | "magazine_published"
   | "profile_impression"
+  | "profile_open"
   | "subscription_impression";
 
 export interface ShoplyActionEvent {
@@ -71,7 +73,7 @@ const appSessionId = `session-${randomId()}`;
 let clientSequence = actionStorage.getNumber(SEQUENCE_KEY) ?? 0;
 let flushPromise: Promise<void> | null = null;
 
-export async function captureActionEvents(events: ShoplyActionEvent[]) {
+async function captureActionEvents(events: ShoplyActionEvent[]) {
   if (!events.length) return;
   const occurredAt = new Date().toISOString();
   const pending = readPending();
@@ -133,12 +135,19 @@ async function flushPending() {
     for (;;) {
       const batch = readPending().slice(0, 50);
       if (!batch.length) return;
-      await apiRequest("/actions:batch", {
-        method: "POST",
-        body: JSON.stringify({ events: batch })
-      });
-      const acknowledged = new Set(batch.map((event) => event.clientEventId));
-      writePending(readPending().filter((event) => !acknowledged.has(event.clientEventId)));
+      await deliverActionBatchWithRecovery(
+        batch,
+        async (events) => {
+          await apiRequest("/actions:batch", {
+            method: "POST",
+            body: JSON.stringify({ events })
+          });
+        },
+        (settledEvents) => {
+          const settled = new Set(settledEvents.map((event) => event.clientEventId));
+          writePending(readPending().filter((event) => !settled.has(event.clientEventId)));
+        }
+      );
     }
   })().finally(() => {
     flushPromise = null;

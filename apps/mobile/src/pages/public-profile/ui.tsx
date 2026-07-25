@@ -1,42 +1,50 @@
-import { FlashList } from "@shopify/flash-list";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FlashList, type FlashListRef } from "@shopify/flash-list";
+import { useQueryClient } from "@tanstack/react-query";
 import { Image as ExpoImage } from "expo-image";
-import { useLocalSearchParams, router, type Href } from "expo-router";
-import { ArrowLeft, SlidersHorizontal, X } from "lucide-react-native";
+import { useIsFocused, useLocalSearchParams, router, type Href } from "expo-router";
+import { ArrowLeft, BookOpen, LayoutGrid, SlidersHorizontal, X } from "lucide-react-native";
 import type { ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
-import { Alert, Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
-import { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Alert,
+  Modal,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View
+} from "react-native";
+import { useSharedValue } from "react-native-reanimated";
 import { Button, Chip, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
 import { useSession } from "@/app/providers/session-provider";
 import { useReviewCategoryTree } from "@/entities/catalog";
 import {
+  SelectionPrivacyBadge,
   useMyMagazines,
   usePublicProfileMagazines,
   type MagazineSummary
 } from "@/entities/magazine";
 import {
-  mapApiReviewSummary,
-  mediaReviews,
+  createReviewDetailFeedKey,
+  getReviewTileDatasetIdentity,
+  getReviewTileItemType,
   ReviewTile,
-  useReviewTileVideoPreview
+  setReviewDetailFeedContext,
+  useMyProfileReviews,
+  usePublicProfileReviews,
+  useReviewTileVideoPreview,
+  useReviewTileViewabilityRefresh
 } from "@/entities/review";
+import { pickUser, usePublicProfile, userKeys } from "@/entities/user";
 import type { ReviewSummary } from "@/entities/review";
-import { apiRequest } from "@/shared/api/client";
 import { captureActionEventsQuietly } from "@/features/event-capture";
+import { displayNickname } from "@/shared/lib/identity";
 import { goBackOrReplace } from "@/shared/lib/navigation";
-import { ShoplySMonogram } from "@/shared/ui/brand";
+import { ShoplyWordmark } from "@/shared/ui/brand";
+import { ProfileAvatarFallback } from "@/shared/ui/profile-avatar-fallback";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
-import type { ReviewSummary as ApiReviewSummary, UserProfile } from "@/shared/api/generated/shoply";
-
-interface PageResult<T> {
-  data: T[];
-  page?: {
-    limit?: number;
-    nextCursor?: string | null;
-  };
-}
+import { profileReviewStatusLabel } from "./model/profile-review-status";
 
 const contentScopes = [
   { id: "all", label: "전체" },
@@ -49,6 +57,8 @@ const sortOptions = [
   { id: "linkClicks", label: "링크클릭순" }
 ] as const;
 
+const defaultSelectionVisibility = { weekly: true, monthly: true, editions: true };
+
 type ContentScope = (typeof contentScopes)[number]["id"];
 type SortOption = (typeof sortOptions)[number]["id"];
 type ProfileTab = "posts" | "magazines";
@@ -56,14 +66,20 @@ type MagazineCadence = "monthly" | "weekly" | "edition";
 
 export function PublicProfilePage() {
   const theme = useShoplyTheme();
+  const screenIsFocused = useIsFocused();
   const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler((event) => {
-    scrollY.value = event.contentOffset.y;
-  });
+  const onScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      scrollY.value = event.nativeEvent.contentOffset.y;
+    },
+    [scrollY]
+  );
   const queryClient = useQueryClient();
   const { user } = useSession();
   const { userId } = useLocalSearchParams<{ userId?: string }>();
   const targetUserId = userId ?? user?.id;
+  const reviewListRef = useRef<FlashListRef<ReviewSummary>>(null);
+  const reviewScrollOffsetRef = useRef(0);
   const enabled = Boolean(targetUserId);
   const isMine = Boolean(user?.id && targetUserId === user.id);
   const [activeTab, setActiveTab] = useState<ProfileTab>("posts");
@@ -75,19 +91,13 @@ export function PublicProfilePage() {
   const [draftContentScope, setDraftContentScope] = useState<ContentScope>("all");
   const [draftSelectedCategoryId, setDraftSelectedCategoryId] = useState<string | null>(null);
   const [draftSortBy, setDraftSortBy] = useState<SortOption>("recent");
-  const videoPreview = useReviewTileVideoPreview();
   const activeFilterCount =
     Number(contentScope !== "all") +
     Number(Boolean(selectedCategoryId)) +
     Number(sortBy !== "recent");
   const categoryQuery = useReviewCategoryTree();
   const categoryOptions = categoryQuery.data ?? [];
-  const profileQuery = useQuery({
-    queryKey: ["profile", "public", targetUserId],
-    enabled,
-    queryFn: () => apiRequest<UserProfile>(`/profiles/${targetUserId}`, { auth: false }),
-    retry: 1
-  });
+  const profileQuery = usePublicProfile(targetUserId, enabled);
   useEffect(() => {
     if (!targetUserId) return;
     captureActionEventsQuietly([
@@ -99,27 +109,38 @@ export function PublicProfilePage() {
       }
     ]);
   }, [targetUserId]);
-  const reviewsQuery = useQuery({
-    queryKey: ["profile", "reviews", targetUserId],
-    enabled,
-    queryFn: async () => {
-      const response = await apiRequest<PageResult<ApiReviewSummary>>(
-        `/reviews?authorUserId=${targetUserId}&limit=120`,
-        {
-          auth: false,
-          unwrapEnvelope: false
-        }
-      );
-      return mediaReviews(response.data.map((review, index) => mapApiReviewSummary(review, index)));
-    },
-    placeholderData: keepPreviousData,
-    retry: 1
-  });
-  const myMagazinesQuery = useMyMagazines(enabled && isMine);
-  const publicMagazinesQuery = usePublicProfileMagazines(targetUserId, enabled && !isMine);
-  const magazineQuery = isMine ? myMagazinesQuery : publicMagazinesQuery;
-
+  const myReviewsQuery = useMyProfileReviews(user?.id, enabled && isMine);
+  const publicReviewsQuery = usePublicProfileReviews(targetUserId, enabled && !isMine);
+  const reviewsQuery = isMine ? myReviewsQuery : publicReviewsQuery;
   const profile = profileQuery.data;
+  const selectionVisibility = profile?.selectionVisibility ?? defaultSelectionVisibility;
+  const visibleSelectionCadences = useMemo(() => {
+    if (isMine) return ["monthly", "weekly", "edition"] satisfies MagazineCadence[];
+
+    return (
+      [
+        selectionVisibility.monthly ? "monthly" : null,
+        selectionVisibility.weekly ? "weekly" : null,
+        selectionVisibility.editions ? "edition" : null
+      ] as Array<MagazineCadence | null>
+    ).filter((value): value is MagazineCadence => value !== null);
+  }, [
+    isMine,
+    selectionVisibility.editions,
+    selectionVisibility.monthly,
+    selectionVisibility.weekly
+  ]);
+  const showSelectionTab = Boolean(profile) && visibleSelectionCadences.length > 0;
+  const visibleActiveTab: ProfileTab = showSelectionTab ? activeTab : "posts";
+  const visibleMagazineCadence = visibleSelectionCadences.includes(magazineCadence)
+    ? magazineCadence
+    : (visibleSelectionCadences[0] ?? "monthly");
+  const myMagazineQuery = useMyMagazines(enabled && isMine && showSelectionTab && Boolean(profile));
+  const publicMagazineQuery = usePublicProfileMagazines(
+    targetUserId,
+    enabled && !isMine && showSelectionTab && Boolean(profile)
+  );
+  const magazineQuery = isMine ? myMagazineQuery : publicMagazineQuery;
   const showProfileSkeleton = enabled && profileQuery.isPending && !profile;
   const showReviewSkeleton = enabled && reviewsQuery.isPending;
   const showMagazineSkeleton = enabled && magazineQuery.isPending;
@@ -135,26 +156,51 @@ export function PublicProfilePage() {
       ...(parent?.children ?? []).map((category) => category.id)
     ]);
   }, [categoryOptions, selectedCategoryId]);
-  const displayedReviews = useMemo(
-    () =>
-      sortReviews(
-        (reviewsQuery.data ?? []).filter((review) => {
-          if (contentScope !== "all" && contentScope !== "review") return false;
-          if (!selectedCategoryIds) return true;
-          return Boolean(review.categoryId && selectedCategoryIds.has(review.categoryId));
-        }),
-        sortBy
-      ),
-    [contentScope, reviewsQuery.data, selectedCategoryIds, sortBy]
+  const displayedReviews = useMemo(() => {
+    const filteredReviews = (reviewsQuery.data ?? []).filter((review) => {
+      if (!isMine && contentScope !== "all" && contentScope !== "review") return false;
+      if (!selectedCategoryIds) return true;
+      return Boolean(review.categoryId && selectedCategoryIds.has(review.categoryId));
+    });
+
+    return isMine ? filteredReviews : sortReviews(filteredReviews, sortBy);
+  }, [contentScope, isMine, reviewsQuery.data, selectedCategoryIds, sortBy]);
+  const videoPreview = useReviewTileVideoPreview({
+    enabled: screenIsFocused && visibleActiveTab === "posts" && !filtersOpen,
+    reviews: displayedReviews,
+    prewarmItemCount: 3
+  });
+  const previewDataIdentity = useMemo(
+    () => getReviewTileDatasetIdentity(displayedReviews),
+    [displayedReviews]
+  );
+  useReviewTileViewabilityRefresh(
+    reviewListRef,
+    previewDataIdentity,
+    videoPreview.resetViewableItems
+  );
+  const onReviewScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      onScroll(event);
+      const nextOffset = Math.max(0, event.nativeEvent.contentOffset.y);
+      const previousOffset = reviewScrollOffsetRef.current;
+      if (nextOffset > previousOffset) {
+        videoPreview.updatePrewarmDirection("forward");
+      } else if (nextOffset < previousOffset) {
+        videoPreview.updatePrewarmDirection("backward");
+      }
+      reviewScrollOffsetRef.current = nextOffset;
+    },
+    [onScroll, videoPreview.updatePrewarmDirection]
   );
   const displayedMagazines = useMemo(
     () =>
       (magazineQuery.data ?? []).filter((issue) =>
-        magazineCadence === "edition"
+        visibleMagazineCadence === "edition"
           ? issue.issueType === "custom"
-          : issue.issueType === "automatic" && issue.cadence === magazineCadence
+          : issue.issueType === "automatic" && issue.cadence === visibleMagazineCadence
       ),
-    [magazineCadence, magazineQuery.data]
+    [magazineQuery.data, visibleMagazineCadence]
   );
 
   const pick = async () => {
@@ -167,8 +213,8 @@ export function PublicProfilePage() {
       return;
     }
     try {
-      await apiRequest<void>(`/users/me/picks/${targetUserId}`, { method: "PUT" });
-      await queryClient.invalidateQueries({ queryKey: ["profile", "public", targetUserId] });
+      await pickUser(targetUserId);
+      await queryClient.invalidateQueries({ queryKey: userKeys.publicProfile(targetUserId) });
       Alert.alert("픽 완료", "이 작성자를 내 픽 목록에 저장했어요.");
     } catch (error) {
       Alert.alert("픽 실패", error instanceof Error ? error.message : "잠시 후 다시 시도해주세요.");
@@ -199,6 +245,27 @@ export function PublicProfilePage() {
     setFiltersOpen(false);
   };
 
+  const selectProfileTab = (tab: ProfileTab) => {
+    if (visibleActiveTab === tab) return;
+    scrollY.value = 0;
+    reviewScrollOffsetRef.current = 0;
+    setActiveTab(tab);
+  };
+
+  const openReviewDetail = (reviewId: string, index: number) => {
+    if (!targetUserId) return;
+    const feedKey = createReviewDetailFeedKey("profile");
+    setReviewDetailFeedContext({
+      key: feedKey,
+      source: "profile",
+      selectedReviewId: reviewId,
+      initialIndex: index,
+      reviews: displayedReviews,
+      profile: { userId: targetUserId }
+    });
+    router.push({ pathname: "/review/[reviewId]", params: { reviewId, feedKey } });
+  };
+
   const listHeader = (
     <View style={styles.headerWrap}>
       {showProfileSkeleton ? (
@@ -213,15 +280,12 @@ export function PublicProfilePage() {
                 contentFit="cover"
               />
             ) : (
-              <ShoplySMonogram size={38} color={theme.semantic.color.primary} />
+              <ProfileAvatarFallback size={42} />
             )}
           </View>
           <View style={styles.profileCopy}>
             <ShoplyText variant="titleLg" numberOfLines={1}>
-              {profile?.nickname ?? "Shoply 작성자"}
-            </ShoplyText>
-            <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-              @{targetUserId?.slice(0, 8) ?? "profile"}
+              {displayNickname(profile?.nickname, "Shoply 작성자")}
             </ShoplyText>
             {profile?.bio ? (
               <ShoplyText variant="bodyMd" numberOfLines={2}>
@@ -246,74 +310,127 @@ export function PublicProfilePage() {
 
       <View
         accessibilityLabel="프로필 콘텐츠 탭"
-        style={[styles.profileTabs, { borderColor: theme.semantic.color.border }]}
+        style={[
+          styles.profileTabs,
+          {
+            backgroundColor: theme.semantic.color.surfaceMuted,
+            borderColor: theme.semantic.color.border
+          }
+        ]}
       >
-        {(["posts", "magazines"] as ProfileTab[]).map((tab) => {
-          const selected = activeTab === tab;
-          return (
-            <Pressable
-              key={tab}
-              accessibilityRole="tab"
-              accessibilityState={{ selected }}
-              onPress={() => {
-                videoPreview.pausePreview();
-                setActiveTab(tab);
-              }}
-              style={[
-                styles.profileTab,
-                selected ? { borderColor: theme.semantic.color.primary } : null
-              ]}
-            >
-              <ShoplyText variant="labelLg" color={selected ? "primary" : "textMuted"}>
-                {tab === "posts" ? "게시물" : "잡지"}
-              </ShoplyText>
-            </Pressable>
-          );
-        })}
+        {(["posts", ...(showSelectionTab ? ["magazines" as const] : [])] as ProfileTab[]).map(
+          (tab) => {
+            const selected = visibleActiveTab === tab;
+            return (
+              <Pressable
+                key={tab}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                accessibilityLabel={tab === "posts" ? "게시물 탭" : "매거진 탭"}
+                onPress={() => selectProfileTab(tab)}
+                style={({ pressed }) => [
+                  styles.profileTab,
+                  selected ? styles.profileTabSelected : styles.profileTabIconOnly,
+                  selected
+                    ? {
+                        backgroundColor: theme.semantic.color.surface,
+                        borderColor: theme.semantic.color.borderStrong
+                      }
+                    : null,
+                  { opacity: pressed ? 0.72 : 1 }
+                ]}
+              >
+                {tab === "posts" ? (
+                  <LayoutGrid
+                    size={18}
+                    color={selected ? theme.semantic.color.primary : theme.semantic.color.textMuted}
+                  />
+                ) : (
+                  <BookOpen
+                    size={18}
+                    color={selected ? theme.semantic.color.primary : theme.semantic.color.textMuted}
+                  />
+                )}
+                {selected ? (
+                  <ShoplyText variant="labelMd" color="primary">
+                    {tab === "posts" ? "게시물" : "매거진"}
+                  </ShoplyText>
+                ) : null}
+              </Pressable>
+            );
+          }
+        )}
       </View>
 
-      {activeTab === "posts" ? (
-        <View style={styles.sectionHeader}>
-          <ShoplyText variant="titleMd" style={{ flex: 1 }}>
-            {isMine ? "내가 올린 게시물" : "게시글 목록"}
-          </ShoplyText>
-          <Button
-            size="icon"
-            variant={activeFilterCount ? "primary" : "secondary"}
-            accessibilityLabel="게시글 필터 열기"
-            icon={
-              <SlidersHorizontal
-                size={19}
-                color={activeFilterCount ? "white" : theme.semantic.color.primary}
+      {visibleActiveTab === "posts" ? (
+        isMine ? (
+          <ScrollView
+            horizontal
+            accessibilityLabel="내 게시글 카테고리"
+            showsHorizontalScrollIndicator={false}
+            style={styles.categoryRail}
+            contentContainerStyle={styles.categoryChips}
+          >
+            <Chip
+              label="전체"
+              selected={!selectedCategoryId}
+              onPress={() => setSelectedCategoryId(null)}
+            />
+            {categoryOptions.map((category) => (
+              <Chip
+                key={category.id}
+                label={category.name}
+                selected={selectedCategoryId === category.id}
+                onPress={() => setSelectedCategoryId(category.id)}
               />
-            }
-            onPress={openFilters}
-          />
-        </View>
-      ) : (
-        <View style={styles.magazineHeader}>
-          <View>
-            <ShoplyText variant="caption" color="primary">
-              SHOPLY ISSUES
-            </ShoplyText>
-            <ShoplyText variant="titleMd">잡지</ShoplyText>
+            ))}
+            {categoryQuery.isPending
+              ? [72, 64, 80].map((width) => (
+                  <Skeleton key={width} width={width} height={36} radius={18} />
+                ))
+              : null}
+          </ScrollView>
+        ) : (
+          <View style={styles.tabToolbar}>
+            <View style={{ flex: 1 }} />
+            <Button
+              size="icon"
+              variant={activeFilterCount ? "primary" : "secondary"}
+              accessibilityLabel="게시글 필터 열기"
+              icon={
+                <SlidersHorizontal
+                  size={19}
+                  color={activeFilterCount ? "white" : theme.semantic.color.primary}
+                />
+              }
+              onPress={openFilters}
+            />
           </View>
+        )
+      ) : (
+        <View style={styles.tabToolbar}>
           <View style={styles.magazineCadenceTabs}>
-            <Chip
-              label="월간"
-              selected={magazineCadence === "monthly"}
-              onPress={() => setMagazineCadence("monthly")}
-            />
-            <Chip
-              label="주간"
-              selected={magazineCadence === "weekly"}
-              onPress={() => setMagazineCadence("weekly")}
-            />
-            <Chip
-              label="에디션"
-              selected={magazineCadence === "edition"}
-              onPress={() => setMagazineCadence("edition")}
-            />
+            {isMine || selectionVisibility.monthly ? (
+              <Chip
+                label="월간"
+                selected={visibleMagazineCadence === "monthly"}
+                onPress={() => setMagazineCadence("monthly")}
+              />
+            ) : null}
+            {isMine || selectionVisibility.weekly ? (
+              <Chip
+                label="주간"
+                selected={visibleMagazineCadence === "weekly"}
+                onPress={() => setMagazineCadence("weekly")}
+              />
+            ) : null}
+            {isMine || selectionVisibility.editions ? (
+              <Chip
+                label="에디션"
+                selected={visibleMagazineCadence === "edition"}
+                onPress={() => setMagazineCadence("edition")}
+              />
+            ) : null}
           </View>
         </View>
       )}
@@ -321,11 +438,8 @@ export function PublicProfilePage() {
   );
 
   return (
-    <SafeAreaView
-      style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
-      edges={["top"]}
-    >
-      <AdaptiveStickyHeader scrollY={scrollY} style={styles.stickyHeader}>
+    <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
+      <AdaptiveStickyHeader includeTopInset scrollY={scrollY} style={styles.stickyHeader}>
         <View style={styles.topBar}>
           <IconButton
             accessibilityLabel="뒤로 가기"
@@ -337,30 +451,34 @@ export function PublicProfilePage() {
           </ShoplyText>
         </View>
       </AdaptiveStickyHeader>
-      {activeTab === "posts" ? (
+      {visibleActiveTab === "posts" ? (
         <FlashList
+          ref={reviewListRef}
+          key="profile-posts-grid"
           data={enabled && !showReviewSkeleton ? displayedReviews : []}
           numColumns={3}
-          extraData={videoPreview.activePreviewReviewId}
+          extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
+            ":"
+          )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
           keyExtractor={(item) => item.id}
+          drawDistance={900}
+          getItemType={getReviewTileItemType}
+          maxItemsInRecyclePool={15}
           viewabilityConfig={videoPreview.viewabilityConfig}
           onViewableItemsChanged={videoPreview.onViewableItemsChanged}
-          onScroll={onScroll}
+          onScroll={onReviewScroll}
+          scrollEventThrottle={32}
           ListHeaderComponent={listHeader}
-          renderItem={({ item }) => (
-            <ReviewTile
+          renderItem={({ item, index }) => (
+            <ProfileReviewTile
               review={item}
-              columns={3}
-              videoPreviewActive={videoPreview.activePreviewReviewId === item.id}
-              onPress={() =>
-                router.push({ pathname: "/review/[reviewId]", params: { reviewId: item.id } })
-              }
+              showOwnerStatus={isMine}
+              viewerUserId={user?.id}
+              videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
+              videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
+              onPress={() => openReviewDetail(item.id, index)}
             />
           )}
-          onScrollBeginDrag={videoPreview.pausePreview}
-          onMomentumScrollBegin={videoPreview.pausePreview}
-          onScrollEndDrag={videoPreview.resumePreview}
-          onMomentumScrollEnd={videoPreview.resumePreview}
           contentContainerStyle={styles.listContent}
           ListEmptyComponent={
             !enabled ? (
@@ -381,7 +499,7 @@ export function PublicProfilePage() {
               />
             ) : reviewsQuery.isFetching ? null : reviewsQuery.isError ? (
               <StatePanel
-                title="공개 리뷰를 불러오지 못했어요"
+                title={isMine ? "내 게시글을 불러오지 못했어요" : "공개 리뷰를 불러오지 못했어요"}
                 body="잠시 후 다시 시도해주세요."
                 actionLabel="다시 시도"
                 onAction={() => void reviewsQuery.refetch()}
@@ -389,17 +507,26 @@ export function PublicProfilePage() {
             ) : (
               <StatePanel
                 title="게시글이 아직 없어요"
-                body="선택한 조건에 맞는 공개 게시글이 없습니다."
+                body={
+                  isMine
+                    ? "등록한 게시글이 없거나 선택한 카테고리에 게시글이 없습니다."
+                    : "선택한 조건에 맞는 공개 게시글이 없습니다."
+                }
               />
             )
           }
         />
       ) : (
         <FlashList
+          key="profile-magazines-grid"
           data={enabled && !showMagazineSkeleton ? displayedMagazines : []}
           numColumns={2}
           keyExtractor={(item) => item.id}
+          drawDistance={900}
+          getItemType={() => "profile-magazine"}
+          maxItemsInRecyclePool={10}
           onScroll={onScroll}
+          scrollEventThrottle={32}
           ListHeaderComponent={listHeader}
           renderItem={({ item }) => <MagazineTile issue={item} />}
           contentContainerStyle={styles.magazineListContent}
@@ -407,7 +534,7 @@ export function PublicProfilePage() {
             !enabled ? (
               <StatePanel
                 title="로그인이 필요해요"
-                body="로그인 후 잡지를 확인할 수 있어요."
+                body="로그인 후 매거진을 확인할 수 있어요."
                 actionLabel="로그인"
                 onAction={() => router.push("/login")}
               />
@@ -415,22 +542,22 @@ export function PublicProfilePage() {
               <MagazineGridSkeleton />
             ) : magazineQuery.isError ? (
               <StatePanel
-                title="잡지를 불러오지 못했어요"
+                title="매거진을 불러오지 못했어요"
                 body="잠시 후 다시 시도해주세요."
                 actionLabel="다시 시도"
                 onAction={() => void magazineQuery.refetch()}
               />
             ) : (
               <StatePanel
-                title={`${magazineCadence === "edition" ? "에디션" : magazineCadence === "monthly" ? "월간" : "주간"}이 아직 없어요`}
+                title={`${visibleMagazineCadence === "edition" ? "에디션" : visibleMagazineCadence === "monthly" ? "월간" : "주간"}이 아직 없어요`}
                 body={
-                  magazineCadence === "edition"
+                  visibleMagazineCadence === "edition"
                     ? isMine
                       ? "쇼플리에서 직접 만든 에디션이 이곳에 표시됩니다."
-                      : "작성자가 공개한 에디션이 준비되면 표시됩니다."
+                      : "작성자가 프로필에 보이게 한 에디션이 준비되면 표시됩니다."
                     : isMine
                       ? "자동 발행이 완료되면 이곳에 표시됩니다."
-                      : "공개된 잡지가 준비되면 이곳에 표시됩니다."
+                      : "프로필에 보이는 매거진이 준비되면 이곳에 표시됩니다."
                 }
               />
             )
@@ -438,74 +565,79 @@ export function PublicProfilePage() {
         />
       )}
 
-      <Modal visible={filtersOpen} transparent animationType="fade" onRequestClose={closeFilters}>
-        <Pressable style={styles.modalBackdrop} onPress={closeFilters} />
-        <View
-          style={[
-            styles.sheet,
-            { backgroundColor: theme.semantic.color.surface },
-            theme.semantic.shadow.overlay
-          ]}
-        >
-          <View style={styles.sheetHeader}>
-            <ShoplyText variant="titleMd">필터</ShoplyText>
-            <Button
-              size="icon"
-              variant="tertiary"
-              accessibilityLabel="게시글 필터 닫기"
-              onPress={closeFilters}
-              icon={<X size={18} color={theme.semantic.color.text} />}
-            />
-          </View>
-          <ScrollView contentContainerStyle={styles.sheetBody} showsVerticalScrollIndicator={false}>
-            <FilterGroup title="콘텐츠">
-              {contentScopes.map((item) => (
-                <Chip
-                  key={item.id}
-                  label={item.label}
-                  selected={draftContentScope === item.id}
-                  onPress={() => setDraftContentScope(item.id)}
-                />
-              ))}
-            </FilterGroup>
-            <FilterGroup title="카테고리">
-              <Chip
-                label="전체 카테고리"
-                selected={!draftSelectedCategoryId}
-                onPress={() => setDraftSelectedCategoryId(null)}
+      {!isMine ? (
+        <Modal visible={filtersOpen} transparent animationType="fade" onRequestClose={closeFilters}>
+          <Pressable style={styles.modalBackdrop} onPress={closeFilters} />
+          <View
+            style={[
+              styles.sheet,
+              { backgroundColor: theme.semantic.color.surface },
+              theme.semantic.shadow.overlay
+            ]}
+          >
+            <View style={styles.sheetHeader}>
+              <ShoplyText variant="titleMd">필터</ShoplyText>
+              <Button
+                size="icon"
+                variant="tertiary"
+                accessibilityLabel="게시글 필터 닫기"
+                onPress={closeFilters}
+                icon={<X size={18} color={theme.semantic.color.text} />}
               />
-              {flatCategoryOptions.map((category) => (
+            </View>
+            <ScrollView
+              contentContainerStyle={styles.sheetBody}
+              showsVerticalScrollIndicator={false}
+            >
+              <FilterGroup title="콘텐츠">
+                {contentScopes.map((item) => (
+                  <Chip
+                    key={item.id}
+                    label={item.label}
+                    selected={draftContentScope === item.id}
+                    onPress={() => setDraftContentScope(item.id)}
+                  />
+                ))}
+              </FilterGroup>
+              <FilterGroup title="카테고리">
                 <Chip
-                  key={category.id}
-                  label={category.name}
-                  selected={draftSelectedCategoryId === category.id}
-                  onPress={() => setDraftSelectedCategoryId(category.id)}
+                  label="전체 카테고리"
+                  selected={!draftSelectedCategoryId}
+                  onPress={() => setDraftSelectedCategoryId(null)}
                 />
-              ))}
-            </FilterGroup>
-            <FilterGroup title="정렬">
-              {sortOptions.map((item) => (
-                <Chip
-                  key={item.id}
-                  label={item.label}
-                  selected={draftSortBy === item.id}
-                  onPress={() => setDraftSortBy(item.id)}
-                />
-              ))}
-            </FilterGroup>
-          </ScrollView>
-          <View style={styles.sheetActions}>
-            <Button
-              label="초기화"
-              variant="tertiary"
-              onPress={resetDraftFilters}
-              style={{ flex: 1 }}
-            />
-            <Button label="필터 적용" onPress={applyDraftFilters} style={{ flex: 1 }} />
+                {flatCategoryOptions.map((category) => (
+                  <Chip
+                    key={category.id}
+                    label={category.name}
+                    selected={draftSelectedCategoryId === category.id}
+                    onPress={() => setDraftSelectedCategoryId(category.id)}
+                  />
+                ))}
+              </FilterGroup>
+              <FilterGroup title="정렬">
+                {sortOptions.map((item) => (
+                  <Chip
+                    key={item.id}
+                    label={item.label}
+                    selected={draftSortBy === item.id}
+                    onPress={() => setDraftSortBy(item.id)}
+                  />
+                ))}
+              </FilterGroup>
+            </ScrollView>
+            <View style={styles.sheetActions}>
+              <Button
+                label="초기화"
+                variant="tertiary"
+                onPress={resetDraftFilters}
+                style={{ flex: 1 }}
+              />
+              <Button label="필터 적용" onPress={applyDraftFilters} style={{ flex: 1 }} />
+            </View>
           </View>
-        </View>
-      </Modal>
-    </SafeAreaView>
+        </Modal>
+      ) : null}
+    </View>
   );
 }
 
@@ -515,7 +647,6 @@ function ProfileHeaderSkeleton() {
       <Skeleton width={86} height={86} radius={43} />
       <View style={styles.profileCopy}>
         <Skeleton width="56%" height={22} radius={7} />
-        <Skeleton width="34%" height={12} radius={5} />
         <Skeleton width="82%" height={14} radius={6} />
       </View>
     </View>
@@ -534,9 +665,59 @@ function ProfileGridSkeleton() {
   );
 }
 
+function ProfileReviewTile({
+  review,
+  showOwnerStatus,
+  viewerUserId,
+  videoPreviewActive,
+  videoPreviewMounted,
+  onPress
+}: {
+  review: ReviewSummary;
+  showOwnerStatus: boolean;
+  viewerUserId?: string | null;
+  videoPreviewActive: boolean;
+  videoPreviewMounted: boolean;
+  onPress: () => void;
+}) {
+  const theme = useShoplyTheme();
+  const statusLabel = showOwnerStatus ? profileReviewStatusLabel(review.status) : null;
+
+  return (
+    <View style={styles.profileReviewTile}>
+      <ReviewTile
+        review={review}
+        columns={3}
+        viewerUserId={viewerUserId}
+        videoPreviewActive={videoPreviewActive}
+        videoPreviewMounted={videoPreviewMounted}
+        onPress={onPress}
+      />
+      {statusLabel ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.ownerStatusBadge,
+            {
+              backgroundColor:
+                review.status === "rejected"
+                  ? theme.semantic.color.dangerFill
+                  : theme.semantic.color.mediaScrimStrong
+            }
+          ]}
+        >
+          <ShoplyText variant="caption" style={styles.ownerStatusText}>
+            {statusLabel}
+          </ShoplyText>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function MagazineGridSkeleton() {
   return (
-    <View style={styles.magazineSkeletonGrid} accessibilityLabel="잡지 불러오는 중">
+    <View style={styles.magazineSkeletonGrid} accessibilityLabel="매거진 불러오는 중">
       {Array.from({ length: 4 }, (_, index) => (
         <View key={index} style={styles.magazineSkeletonTile}>
           <Skeleton height="100%" radius={2} />
@@ -551,7 +732,7 @@ function MagazineTile({ issue }: { issue: MagazineSummary }) {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${issue.issueLabel} 잡지 열기`}
+      accessibilityLabel={`${issue.issueLabel} 매거진 열기`}
       onPress={() => router.push(`/magazine/${issue.id}` as Href)}
       style={({ pressed }) => [styles.magazineTile, { opacity: pressed ? 0.86 : 1 }]}
     >
@@ -563,7 +744,7 @@ function MagazineTile({ issue }: { issue: MagazineSummary }) {
             contentFit="cover"
           />
         ) : (
-          <ShoplySMonogram size={64} color={theme.semantic.color.primary} />
+          <ShoplyWordmark width={112} />
         )}
         <View
           style={[styles.magazineIssueLabel, { backgroundColor: theme.semantic.color.primary }]}
@@ -572,9 +753,15 @@ function MagazineTile({ issue }: { issue: MagazineSummary }) {
             {issue.issueLabel}
           </ShoplyText>
         </View>
+        <View style={styles.magazinePrivacyBadge}>
+          <SelectionPrivacyBadge
+            visibility={issue.visibility}
+            inverse={Boolean(issue.coverImageUrl)}
+          />
+        </View>
         <View style={styles.magazineCoverCopy}>
           <ShoplyText style={styles.magazineCoverTitle} numberOfLines={3}>
-            {issue.coverTitle ?? "SHOPLY ISSUE"}
+            {issue.coverTitle ?? issue.issueLabel}
           </ShoplyText>
         </View>
       </View>
@@ -670,6 +857,14 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     width: 86
   },
+  categoryChips: {
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 4
+  },
+  categoryRail: {
+    marginHorizontal: -10
+  },
   emptyPanel: {
     alignItems: "center",
     gap: 8,
@@ -681,7 +876,7 @@ const styles = StyleSheet.create({
     gap: 9
   },
   headerWrap: {
-    gap: 18,
+    gap: 14,
     paddingBottom: 18,
     paddingHorizontal: 10,
     paddingTop: 8
@@ -722,12 +917,6 @@ const styles = StyleSheet.create({
     letterSpacing: -0.8,
     lineHeight: 25
   },
-  magazineHeader: {
-    alignItems: "flex-end",
-    flexDirection: "row",
-    justifyContent: "space-between",
-    paddingTop: 4
-  },
   magazineInverseText: { color: "#FFFFFF" },
   magazineIssueLabel: {
     left: 10,
@@ -738,8 +927,9 @@ const styles = StyleSheet.create({
   },
   magazineListContent: {
     paddingBottom: 120,
-    paddingHorizontal: 6
+    paddingHorizontal: 2
   },
+  magazinePrivacyBadge: { position: "absolute", right: 8, top: 8 },
   magazineSkeletonGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -762,6 +952,19 @@ const styles = StyleSheet.create({
     right: 0,
     top: 0
   },
+  ownerStatusBadge: {
+    borderRadius: 999,
+    left: 8,
+    maxWidth: "78%",
+    minHeight: 24,
+    paddingHorizontal: 8,
+    position: "absolute",
+    top: 8,
+    justifyContent: "center"
+  },
+  ownerStatusText: {
+    color: "#FFFFFF"
+  },
   profileCopy: {
     flex: 1,
     gap: 5,
@@ -774,23 +977,34 @@ const styles = StyleSheet.create({
     paddingHorizontal: 2,
     paddingVertical: 8
   },
+  profileReviewTile: {
+    flex: 1,
+    minWidth: 0,
+    position: "relative"
+  },
   profileTab: {
     alignItems: "center",
-    borderBottomWidth: 2,
-    flex: 1,
-    paddingBottom: 11,
-    paddingTop: 8
+    borderColor: "transparent",
+    borderRadius: 11,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    gap: 6,
+    height: 38,
+    justifyContent: "center"
+  },
+  profileTabIconOnly: {
+    width: 42
+  },
+  profileTabSelected: {
+    width: 92
   },
   profileTabs: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    alignSelf: "flex-start",
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
-    marginHorizontal: -10
-  },
-  sectionHeader: {
-    alignItems: "center",
-    flexDirection: "row",
-    justifyContent: "space-between",
-    paddingTop: 8
+    gap: 4,
+    padding: 3
   },
   sheet: {
     borderTopLeftRadius: 20,
@@ -835,6 +1049,12 @@ const styles = StyleSheet.create({
   stickyHeader: {
     paddingHorizontal: 10,
     paddingVertical: 4
+  },
+  tabToolbar: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    minHeight: 44
   },
   topBar: {
     alignItems: "center",

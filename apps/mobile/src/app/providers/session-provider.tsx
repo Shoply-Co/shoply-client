@@ -1,10 +1,28 @@
-import { createContext, PropsWithChildren, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  createContext,
+  PropsWithChildren,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState
+} from "react";
 import { router } from "expo-router";
 import { apiRequest } from "@/shared/api/client";
 import { queryClient } from "@/shared/api/query-client";
-import { clearTokens, readAccessToken, readRefreshToken, saveTokens } from "@/shared/storage/secure-store";
+import {
+  clearStoredSessionTokens,
+  refreshStoredSession,
+  replaceStoredSessionTokens
+} from "@/shared/api/session-refresh";
+import { readAccessToken, readRefreshToken } from "@/shared/storage/secure-store";
 import { OAUTH_REDIRECT_URI } from "@/shared/config/constants";
 import { fetchPolicyConsentState } from "@/entities/policy";
+import {
+  clearSessionBootstrap,
+  readSessionBootstrap,
+  saveSessionBootstrap
+} from "@/entities/session";
 
 interface SessionUser {
   id: string;
@@ -48,6 +66,7 @@ interface SessionContextValue {
   hasRequiredConsents: boolean;
   policyStateLoaded: boolean;
   onboardingCompleted: boolean;
+  markOnboardingCompleted: () => void;
   completeOAuth: (
     provider: string,
     authorizationCode: string,
@@ -67,57 +86,95 @@ const handoffCompletions = new Map<string, Promise<AuthCompletionResult>>();
 const consumedHandoffCodes = new Set<string>();
 
 export function SessionProvider({ children }: PropsWithChildren) {
-  const [user, setUser] = useState<SessionUser | null>(null);
-  const [initializing, setInitializing] = useState(true);
-  const [hasRequiredConsents, setHasRequiredConsents] = useState(false);
-  const [policyStateLoaded, setPolicyStateLoaded] = useState(true);
+  const [initialBootstrap] = useState(readSessionBootstrap);
+  const [user, setUser] = useState<SessionUser | null>(initialBootstrap?.user ?? null);
+  const [initializing, setInitializing] = useState(!initialBootstrap);
+  const [hasRequiredConsents, setHasRequiredConsents] = useState(
+    initialBootstrap?.hasRequiredConsents ?? false
+  );
+  const [policyStateLoaded, setPolicyStateLoaded] = useState(Boolean(initialBootstrap));
 
-  const loadSessionState = useCallback(async (sessionUser?: SessionUser) => {
-    setPolicyStateLoaded(false);
+  const loadSessionState = useCallback(
+    async (sessionUser?: SessionUser, options: { preserveCachedPolicyState?: boolean } = {}) => {
+      if (!options.preserveCachedPolicyState) setPolicyStateLoaded(false);
 
-    let nextUser = sessionUser ?? null;
-    try {
-      const me = await apiRequest<SessionUser>("/users/me");
-      nextUser = { ...sessionUser, ...me };
-    } catch (error) {
-      if (!nextUser) throw error;
-    }
+      const userRequest =
+        typeof sessionUser?.onboardingCompleted === "boolean"
+          ? Promise.resolve(sessionUser)
+          : apiRequest<SessionUser>("/users/me");
+      const [meResult, policyResult] = await Promise.allSettled([
+        userRequest,
+        fetchPolicyConsentState()
+      ]);
+      const nextUser =
+        meResult.status === "fulfilled" ? { ...sessionUser, ...meResult.value } : sessionUser;
 
-    setUser(nextUser);
+      if (!nextUser) {
+        throw meResult.status === "rejected" ? meResult.reason : new Error("session_user_missing");
+      }
 
-    try {
-      const policyState = await fetchPolicyConsentState();
-      setHasRequiredConsents(policyState.hasRequiredConsents);
-    } catch {
-      setHasRequiredConsents(false);
-    } finally {
+      setUser(nextUser);
+
+      if (policyResult.status === "fulfilled") {
+        setHasRequiredConsents(policyResult.value.hasRequiredConsents);
+        if (typeof nextUser.onboardingCompleted === "boolean") {
+          saveSessionBootstrap(
+            {
+              id: nextUser.id,
+              status: nextUser.status,
+              onboardingCompleted: nextUser.onboardingCompleted
+            },
+            policyResult.value.hasRequiredConsents
+          );
+        }
+      } else if (!options.preserveCachedPolicyState) {
+        setHasRequiredConsents(false);
+      }
       setPolicyStateLoaded(true);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     let mounted = true;
 
     async function restore() {
       try {
-        const token = await readAccessToken();
         const refreshToken = await readRefreshToken();
 
         if (!mounted) return;
 
-        if (token && refreshToken) {
-          const session = await apiRequest<AuthSession>("/auth/session/refresh", {
-            method: "POST",
-            auth: false,
-            body: JSON.stringify({ refreshToken })
-          });
-          await saveTokens(session.accessToken, session.refreshToken);
-          if (mounted) await loadSessionState(session.user);
+        if (refreshToken) {
+          const session = await refreshStoredSession();
+          if (!session) throw new Error("session_refresh_failed");
+          if (mounted) {
+            const canUseBootstrap = initialBootstrap?.user.id === session.user.id;
+            const restoredUser = canUseBootstrap
+              ? {
+                  ...session.user,
+                  onboardingCompleted:
+                    Boolean(session.user.onboardingCompleted) ||
+                    initialBootstrap.user.onboardingCompleted
+                }
+              : session.user;
+            setUser(restoredUser);
+            if (!canUseBootstrap) {
+              setHasRequiredConsents(false);
+              setPolicyStateLoaded(false);
+            }
+            await loadSessionState(restoredUser, {
+              preserveCachedPolicyState: canUseBootstrap
+            });
+          }
         } else {
+          clearSessionBootstrap();
+          setUser(null);
+          setHasRequiredConsents(false);
           setPolicyStateLoaded(true);
         }
       } catch {
-        await clearTokens();
+        await clearStoredSessionTokens();
+        clearSessionBootstrap();
         if (!mounted) return;
         setUser(null);
         setHasRequiredConsents(false);
@@ -132,11 +189,12 @@ export function SessionProvider({ children }: PropsWithChildren) {
     return () => {
       mounted = false;
     };
-  }, [loadSessionState]);
+  }, [initialBootstrap, loadSessionState]);
 
   const refreshSessionState = useCallback(async () => {
     const token = await readAccessToken();
     if (!token) {
+      clearSessionBootstrap();
       setUser(null);
       setHasRequiredConsents(false);
       setPolicyStateLoaded(true);
@@ -147,7 +205,8 @@ export function SessionProvider({ children }: PropsWithChildren) {
 
   const persistSession = useCallback(
     async (session: AuthSession) => {
-      await saveTokens(session.accessToken, session.refreshToken);
+      await replaceStoredSessionTokens(session.accessToken, session.refreshToken);
+      setUser(session.user);
       await loadSessionState(session.user);
     },
     [loadSessionState]
@@ -166,12 +225,29 @@ export function SessionProvider({ children }: PropsWithChildren) {
   );
 
   const clearLocalSession = useCallback(async () => {
-    await clearTokens();
+    await clearStoredSessionTokens();
+    clearSessionBootstrap();
     queryClient.clear();
     setUser(null);
     setHasRequiredConsents(false);
     setPolicyStateLoaded(true);
   }, []);
+
+  const markOnboardingCompleted = useCallback(() => {
+    setUser((currentUser) => {
+      if (!currentUser) return currentUser;
+      const completedUser = { ...currentUser, onboardingCompleted: true };
+      saveSessionBootstrap(
+        {
+          id: completedUser.id,
+          status: completedUser.status,
+          onboardingCompleted: true
+        },
+        hasRequiredConsents
+      );
+      return completedUser;
+    });
+  }, [hasRequiredConsents]);
 
   const completeOAuth = useCallback(
     async (
@@ -262,6 +338,7 @@ export function SessionProvider({ children }: PropsWithChildren) {
       hasRequiredConsents,
       policyStateLoaded,
       onboardingCompleted: Boolean(user?.onboardingCompleted),
+      markOnboardingCompleted,
       completeOAuth,
       completeOAuthHandoff,
       reactivateDeactivatedAccount,
@@ -273,6 +350,7 @@ export function SessionProvider({ children }: PropsWithChildren) {
       initializing,
       hasRequiredConsents,
       policyStateLoaded,
+      markOnboardingCompleted,
       completeOAuth,
       completeOAuthHandoff,
       reactivateDeactivatedAccount,
@@ -290,6 +368,8 @@ export function useSession() {
   return context;
 }
 
-function isDeactivatedAccountChallenge(value: AuthCompletion): value is DeactivatedAccountChallenge {
+function isDeactivatedAccountChallenge(
+  value: AuthCompletion
+): value is DeactivatedAccountChallenge {
   return Boolean(value && "requiresReactivation" in value && value.requiresReactivation);
 }

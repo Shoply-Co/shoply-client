@@ -4,8 +4,8 @@ import type {
   Brand,
   BrandIdentityCandidate,
   Category,
-  MerchantIdentityCandidate,
-  MerchantSite
+  MerchantSite,
+  MerchantIdentityCandidate
 } from "@/shared/api/generated/shoply";
 
 export interface CategoryOption {
@@ -17,10 +17,11 @@ export interface CategoryOption {
   children?: CategoryOption[];
 }
 
-export type CatalogFilterSurface = "review_create" | "search" | "both";
+type CatalogFilterSurface = "review_create" | "search" | "both";
 export type CatalogFilterScope = "broad_common" | "subcategory_custom";
-export type CatalogFilterInputType = "single_select" | "multi_select" | "range_band" | "searchable_select" | "boolean";
-export type CatalogFilterValueType = "string" | "string_array" | "boolean";
+type CatalogFilterInputType =
+  "single_select" | "multi_select" | "range_band" | "searchable_select" | "boolean";
+type CatalogFilterValueType = "string" | "string_array" | "boolean";
 
 export interface CatalogFilterOption {
   value: string;
@@ -47,10 +48,35 @@ export interface CatalogFilterDefinition {
   required: boolean;
 }
 
-export interface CategoryFilterSchema {
+interface CategoryFilterSchema {
   category: CategoryOption | null;
   parentCategory: CategoryOption | null;
   filters: CatalogFilterDefinition[];
+}
+
+const identitySearchCacheTtlMs = 5 * 60 * 1000;
+const brandSearchCache = new Map<string, { expiresAt: number; items: Brand[] }>();
+const merchantSearchCache = new Map<string, { expiresAt: number; items: MerchantSite[] }>();
+
+function normalizeIdentitySearchQuery(value: string) {
+  return value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function readIdentitySearchCache<T>(
+  cache: Map<string, { expiresAt: number; items: T[] }>,
+  query: string
+) {
+  const entry = cache.get(query);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(query);
+    return null;
+  }
+  return entry.items;
+}
+
+function unwrapCatalogList<T>(response: T[] | { data?: T[] }) {
+  return Array.isArray(response) ? response : (response.data ?? []);
 }
 
 function toCategoryOption(category: Category): CategoryOption {
@@ -63,27 +89,18 @@ function toCategoryOption(category: Category): CategoryOption {
   };
 }
 
-export function useReviewCategories() {
-  return useQuery({
-    queryKey: ["catalog", "categories", "depth-1"],
-    queryFn: async () => {
-      const response = await apiRequest<Category[] | { data?: Category[] }>("/categories?depth=1", { auth: false });
-      const categories = Array.isArray(response) ? response : response.data ?? [];
-      return categories.map(toCategoryOption);
-    },
-    retry: 1,
-    throwOnError: true
-  });
-}
-
 export function useReviewCategoryTree() {
   return useQuery({
     queryKey: ["catalog", "categories", "tree"],
     queryFn: async () => {
-      const response = await apiRequest<Category[] | { data?: Category[] }>("/categories", { auth: false });
-      const categories = (Array.isArray(response) ? response : response.data ?? [])
+      const response = await apiRequest<Category[] | { data?: Category[] }>("/categories", {
+        auth: false
+      });
+      const categories = (Array.isArray(response) ? response : (response.data ?? []))
         .filter((category) => category.status === "active")
-        .sort((left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name));
+        .sort(
+          (left, right) => left.sortOrder - right.sortOrder || left.name.localeCompare(right.name)
+        );
       const childrenByParent = new Map<string, CategoryOption[]>();
 
       for (const category of categories.filter((item) => item.depth === 2 && item.parentId)) {
@@ -103,33 +120,6 @@ export function useReviewCategoryTree() {
   });
 }
 
-export function useCatalogBrands() {
-  return useQuery({
-    queryKey: ["catalog", "brands", "review-create"],
-    queryFn: async () => {
-      const response = await apiRequest<Brand[] | { data?: Brand[] }>("/brands?limit=50", {
-        auth: false
-      });
-      return Array.isArray(response) ? response : response.data ?? [];
-    },
-    retry: 1
-  });
-}
-
-export function useCatalogMerchantSites() {
-  return useQuery({
-    queryKey: ["catalog", "merchant-sites", "review-create"],
-    queryFn: async () => {
-      const response = await apiRequest<MerchantSite[] | { data?: MerchantSite[] }>(
-        "/merchant-sites?limit=50",
-        { auth: false }
-      );
-      return Array.isArray(response) ? response : response.data ?? [];
-    },
-    retry: 1
-  });
-}
-
 export function findBrandCandidates(name: string) {
   return apiRequest<BrandIdentityCandidate[]>("/brands/candidates", {
     method: "POST",
@@ -144,8 +134,46 @@ export function findMerchantCandidates(name: string) {
   });
 }
 
+export async function searchExistingBrands(name: string) {
+  const query = normalizeIdentitySearchQuery(name);
+  if (!query) return [];
+  const cached = readIdentitySearchCache(brandSearchCache, query);
+  if (cached) return cached;
 
-export function useCategoryFilters(categoryId?: string | null, surface: CatalogFilterSurface = "both") {
+  const params = new URLSearchParams({ q: name.trim(), limit: "8" });
+  const response = await apiRequest<Brand[] | { data?: Brand[] }>(`/brands?${params.toString()}`, {
+    auth: false
+  });
+  const items = unwrapCatalogList(response).filter((brand) => brand.status !== "blocked");
+  brandSearchCache.set(query, { expiresAt: Date.now() + identitySearchCacheTtlMs, items });
+  return items;
+}
+
+export async function searchExistingMerchantSites(name: string) {
+  const query = normalizeIdentitySearchQuery(name);
+  if (!query) return [];
+  const cached = readIdentitySearchCache(merchantSearchCache, query);
+  if (cached) return cached;
+
+  const params = new URLSearchParams({ q: name.trim(), limit: "8" });
+  const response = await apiRequest<MerchantSite[] | { data?: MerchantSite[] }>(
+    `/merchant-sites?${params.toString()}`,
+    { auth: false }
+  );
+  const items = unwrapCatalogList(response).filter(
+    (merchantSite) => merchantSite.status !== "blocked"
+  );
+  merchantSearchCache.set(query, {
+    expiresAt: Date.now() + identitySearchCacheTtlMs,
+    items
+  });
+  return items;
+}
+
+export function useCategoryFilters(
+  categoryId?: string | null,
+  surface: CatalogFilterSurface = "both"
+) {
   return useQuery({
     queryKey: ["catalog", "category-filters", categoryId ?? "none", surface],
     enabled: Boolean(categoryId),

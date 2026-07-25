@@ -9,9 +9,11 @@ import type {
 } from "@/shared/api/generated/shoply";
 import { DisclosureState, ReviewLinkSticker, ReviewMediaItem, ReviewSummary } from "../model/types";
 import { firstNonEmptyString, isLikelyImageUrl, isLikelyVideoUrl } from "../lib/media-url";
+import { purchaseVerificationLabel } from "../model/purchase-verification";
 
-export function mapApiDisclosure(state?: ApiDisclosureState | string): DisclosureState {
-  if (!state || state === "none" || state === "direct_purchase") return "none";
+function mapApiDisclosure(state?: ApiDisclosureState | string): DisclosureState {
+  if (!state || state === "none") return "none";
+  if (state === "direct_purchase") return "direct_purchase";
   if (state === "affiliate") return "affiliate";
   if (state === "paid_sponsorship") return "sponsored";
   if (state === "gifted") return "provided";
@@ -28,6 +30,7 @@ export function mapApiReviewSummary(
     body?: string;
     productId?: string | null;
     brandId?: string | null;
+    _activityAt?: string;
   };
   const preview = review.bodyPreview ?? raw.body ?? "";
   const productName = review.product?.name ?? review.title ?? preview.slice(0, 24) ?? "Shoply 리뷰";
@@ -45,6 +48,7 @@ export function mapApiReviewSummary(
 
   return {
     id: review.id,
+    status: review.status,
     authorId: review.author.userId,
     productId: raw.productId ?? review.product?.id ?? null,
     brandId: raw.brandId ?? review.brand?.id ?? review.product?.brand?.id ?? null,
@@ -72,7 +76,8 @@ export function mapApiReviewSummary(
     linkClicks: metrics.validLinkClickCount ?? metrics.rawLinkClickCount ?? 0,
     hasLinks: Boolean(review.activeLinkCount),
     stickers: [],
-    publishedAt: review.publishedAt ?? undefined
+    publishedAt: review.publishedAt ?? undefined,
+    activityAt: raw._activityAt
   };
 }
 
@@ -98,14 +103,6 @@ function uniqueNames(values: Array<string | null | undefined>) {
     names.push(name);
     return names;
   }, []);
-}
-
-function purchaseVerificationLabel(status?: string | null) {
-  if (status === "verified") return "구매 인증";
-  if (status === "pending") return "인증 대기";
-  if (status === "review_required") return "인증 검토";
-  if (status === "rejected") return "인증 반려";
-  return undefined;
 }
 
 export function mapApiReviewDetail(review: ApiReviewDetail, index = 0): ReviewSummary {
@@ -134,7 +131,7 @@ function urlFromStorageKey(value?: string | null) {
 function mapApiReviewMedia(media: ApiReviewMedia[]): ReviewMediaItem[] {
   return media
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item.status !== "deleted" && item.status !== "blocked")
+    .filter(({ item }) => item.status === "ready")
     .sort(
       (left, right) =>
         Number(left.item.sortOrder ?? left.index) - Number(right.item.sortOrder ?? right.index)
@@ -169,6 +166,15 @@ function mapApiReviewMedia(media: ApiReviewMedia[]): ReviewMediaItem[] {
         responsiveUrls.video,
         directVideoUrl
       );
+      const previewVideoUrl =
+        mediaType === "video"
+          ? firstNonEmptyString(
+              responsiveUrls.video_720p,
+              responsiveUrls.video,
+              responsiveUrls.video_1080p,
+              videoUrl
+            )
+          : undefined;
       const url = mediaType === "video" ? videoUrl : imageUrl;
       const previewUrl =
         mediaType === "video"
@@ -181,6 +187,7 @@ function mapApiReviewMedia(media: ApiReviewMedia[]): ReviewMediaItem[] {
         mediaType,
         url,
         previewUrl,
+        previewVideoUrl,
         thumbnailUrl,
         storageUrl,
         width: item.width ?? null,
@@ -203,6 +210,14 @@ function inferMediaTypeFromUrl(value: string): ReviewMediaItem["mediaType"] {
 }
 
 export function extractHomeReviewSummaries(home?: HomeEnvelopeData): ReviewSummary[] {
+  const feedSection = home?.sections.find((section) => section.key === "for-you");
+  return extractHomeSectionReviewSummaries(home, feedSection ? "for-you" : undefined);
+}
+
+function extractHomeSectionReviewSummaries(
+  home?: HomeEnvelopeData,
+  sectionKey?: string
+): ReviewSummary[] {
   if (!home) return [];
   const categoriesById = new Map(
     (home.categories ?? []).map((category) => [category.id, category])
@@ -211,11 +226,22 @@ export function extractHomeReviewSummaries(home?: HomeEnvelopeData): ReviewSumma
 
   return (
     home.sections
+      ?.filter((section) => !sectionKey || section.key === sectionKey)
       ?.flatMap((section) => section.items)
       .filter((item) => item.itemType === "review")
-      .map((item, index) =>
-        mapApiReviewSummary(item.data as ApiReviewSummary, index, categoriesById)
-      )
+      .map((item, index) => ({
+        ...mapApiReviewSummary(item.data as ApiReviewSummary, index, categoriesById),
+        ...(item.reasonCode && item.reasonLabel
+          ? {
+              recommendation: {
+                reasonCode: item.reasonCode,
+                reasonLabel: item.reasonLabel,
+                trackingToken: item.trackingToken,
+                rank: item.rank
+              }
+            }
+          : {})
+      }))
       .filter((review) => {
         if (seen.has(review.id)) return false;
         seen.add(review.id);
@@ -227,14 +253,28 @@ export function extractHomeReviewSummaries(home?: HomeEnvelopeData): ReviewSumma
 function mapApiReviewLink(link: ApiReviewLink): ReviewLinkSticker | null {
   if (link.status === "deleted" || link.status === "replaced") return null;
 
+  const raw = link as ApiReviewLink & {
+    domain?: string | null;
+    merchantName?: string | null;
+    normalizedUrl?: string | null;
+    url?: string | null;
+  };
+  const url =
+    firstNonEmptyString(link.destination?.normalizedUrl, raw.normalizedUrl, raw.url) ?? "";
   const merchantName =
     link.destination?.merchantSite?.name ??
     link.offer?.merchantSite?.name ??
+    raw.merchantName ??
     link.label ??
     "상품 링크";
-  const url = link.destination?.normalizedUrl;
-  if (!url) return null;
-  const domain = link.destination?.domain ?? link.destination?.merchantSite?.domain ?? "unknown";
+  const domain =
+    firstNonEmptyString(
+      link.destination?.domain,
+      link.destination?.merchantSite?.domain,
+      link.offer?.merchantSite?.domain,
+      raw.domain,
+      domainFromUrl(url)
+    ) ?? "";
   const stickerType = normalizeStickerType(link.stickerType, link.inputMethod);
 
   return {
@@ -244,15 +284,31 @@ function mapApiReviewLink(link: ApiReviewLink): ReviewLinkSticker | null {
     merchantName,
     domain,
     url,
-    xRatio: Number(link.xRatio ?? 0.52),
-    yRatio: Number(link.yRatio ?? 0.56),
-    widthRatio: Number(link.widthRatio ?? 0.34),
-    heightRatio: Number(link.heightRatio ?? 0.08),
+    xRatio: normalizedRatio(link.xRatio, 0.52),
+    yRatio: normalizedRatio(link.yRatio, 0.56),
+    widthRatio: normalizedRatio(link.widthRatio, 0.34, 0.04),
+    heightRatio: normalizedRatio(link.heightRatio, 0.08, 0.04),
     type: stickerType,
     visualVariant: normalizeVisualVariant(link.visualVariant),
     emoji: link.emoji ?? undefined,
-    assetUrl: link.assetUrl ?? null
+    assetUrl: link.assetUrl ?? null,
+    status: link.status
   };
+}
+
+function normalizedRatio(value: number | string | null | undefined, fallback: number, minimum = 0) {
+  const ratio = Number(value);
+  if (!Number.isFinite(ratio)) return fallback;
+  return Math.max(minimum, Math.min(1, ratio));
+}
+
+function domainFromUrl(value: string) {
+  if (!value) return undefined;
+  try {
+    return new URL(value).hostname || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeStickerType(
@@ -282,5 +338,8 @@ function normalizeVisualVariant(
   if (value === "badge") return "badge";
   if (value === "pointer") return "pointer";
   if (value === "spark") return "spark";
+  if (value === "shoply_stamp") return "shoply_stamp";
+  if (value === "shoply_ticket") return "shoply_ticket";
+  if (value === "shoply_tag") return "shoply_tag";
   return undefined;
 }

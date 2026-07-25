@@ -12,9 +12,17 @@ import { useShoplyTheme } from "../../themes/theme-provider";
 interface SearchFieldProps extends TextInputProps {
   onClear?: () => void;
   loading?: boolean;
+  searchIconColor?: string;
 }
 
-export function SearchField({ value, onClear, loading = false, style, ...props }: SearchFieldProps) {
+export function SearchField({
+  value,
+  onClear,
+  loading = false,
+  searchIconColor,
+  style,
+  ...props
+}: SearchFieldProps) {
   const theme = useShoplyTheme();
   const token = theme.component.input;
   const iconColor = theme.semantic.color.textMuted;
@@ -30,7 +38,7 @@ export function SearchField({ value, onClear, loading = false, style, ...props }
         }
       ]}
     >
-      <Search size={19} color={iconColor} />
+      <Search size={19} color={searchIconColor ?? iconColor} />
       <TextInput
         {...props}
         value={value}
