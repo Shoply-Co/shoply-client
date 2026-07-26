@@ -5,6 +5,7 @@ import type { ReviewSummary } from "@/entities/review";
 const HOME_REVIEW_PAGE_LIMIT = 36;
 const REPEATED_SECTION_MIN_REVIEW_DISTANCE = 8;
 const MONTHLY_CATEGORY_FIRST_POSITION = 20;
+export const HOME_REVIEW_RAIL_MIN_ITEMS = 2;
 
 export interface HomeSectionPlacement {
   id: string;
@@ -15,6 +16,12 @@ export interface HomeSectionPlacement {
 export interface MonthlyCategoryRail {
   reviews: ReviewSummary[];
   section: HomeSection;
+}
+
+export interface HomeReviewRailExclusionScope {
+  sectionId: string;
+  feedPrefixReviewCount: number;
+  carryResolvedReviewIdsForward?: boolean;
 }
 
 interface MonthlyCategoryRailOptions {
@@ -48,13 +55,9 @@ export function createMonthlyCategoryRails({
   const eligibleCategoryIds = new Set(eligibleCategories.map((category) => category.id));
   const reviewsByCategoryId = new Map<string, ReviewSummary[]>();
   const seenReviewIdsByCategoryId = new Map<string, Set<string>>();
-  const firstSeenCategoryOrder = new Map<string, number>();
 
   for (const review of [...serverSectionReviews, ...loadedReviews]) {
     if (!review.categoryId || !eligibleCategoryIds.has(review.categoryId)) continue;
-    if (!firstSeenCategoryOrder.has(review.categoryId)) {
-      firstSeenCategoryOrder.set(review.categoryId, firstSeenCategoryOrder.size);
-    }
     const seenReviewIds = seenReviewIdsByCategoryId.get(review.categoryId) ?? new Set<string>();
     if (seenReviewIds.has(review.id)) continue;
     seenReviewIds.add(review.id);
@@ -65,22 +68,12 @@ export function createMonthlyCategoryRails({
   }
 
   const preferredCategoryId = serverSection?.context?.categoryId;
-  const orderedCategories = eligibleCategories
-    .filter((category) => (reviewsByCategoryId.get(category.id)?.length ?? 0) > 0)
-    .sort((left, right) => {
-      if (left.id === preferredCategoryId) return -1;
-      if (right.id === preferredCategoryId) return 1;
-      return (
-        (firstSeenCategoryOrder.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
-        (firstSeenCategoryOrder.get(right.id) ?? Number.MAX_SAFE_INTEGER)
-      );
-    });
   const firstPosition = Math.max(
     0,
     serverSection?.insertAfterReviewCount ?? MONTHLY_CATEGORY_FIRST_POSITION
   );
 
-  return orderedCategories.map((category, index) => ({
+  return eligibleCategories.map((category, index) => ({
     reviews: reviewsByCategoryId.get(category.id) ?? [],
     section: {
       key: "monthly-category",
@@ -143,6 +136,52 @@ export function createHomeSectionPlacements(
   );
 }
 
+export function homeSectionCategoryId(section: HomeSection, fallbackCategoryId?: string | null) {
+  return section.context?.categoryId ?? fallbackCategoryId ?? null;
+}
+
+export function homeSectionPlacementId(section: HomeSection) {
+  return placementId(section, 0);
+}
+
+export function eligibleHomeReviewRailReviews(
+  reviews: ReviewSummary[],
+  excludedReviewIds: readonly string[],
+  minimumItemCount = HOME_REVIEW_RAIL_MIN_ITEMS
+) {
+  const excludedIds = new Set(excludedReviewIds);
+  const seenIds = new Set<string>();
+  const eligibleReviews = reviews.filter((review) => {
+    if (excludedIds.has(review.id) || seenIds.has(review.id)) return false;
+    seenIds.add(review.id);
+    return true;
+  });
+  return eligibleReviews.length >= Math.max(1, minimumItemCount) ? eligibleReviews : [];
+}
+
+export function createHomeReviewRailExclusions(
+  feedReviewIds: readonly string[],
+  orderedScopes: readonly HomeReviewRailExclusionScope[],
+  resolvedReviewIdsBySection: Readonly<Record<string, readonly string[]>>
+) {
+  const priorRailReviewIds = new Set<string>();
+  return orderedScopes.reduce<Record<string, string[]>>((exclusions, scope) => {
+    const feedPrefixReviewCount = Math.max(0, scope.feedPrefixReviewCount);
+    const excludedReviewIds = new Set(feedReviewIds.slice(0, feedPrefixReviewCount));
+    for (const reviewId of priorRailReviewIds) {
+      excludedReviewIds.add(reviewId);
+    }
+    exclusions[scope.sectionId] = [...excludedReviewIds];
+
+    if (scope.carryResolvedReviewIdsForward) {
+      for (const reviewId of resolvedReviewIdsBySection[scope.sectionId] ?? []) {
+        priorRailReviewIds.add(reviewId);
+      }
+    }
+    return exclusions;
+  }, {});
+}
+
 function moveAfterNearbyInitialSection(position: number, reservedPositions: number[]) {
   let nextPosition = position;
   let nearbyPosition = reservedPositions.find(
@@ -162,9 +201,12 @@ function moveAfterNearbyInitialSection(position: number, reservedPositions: numb
 }
 
 function placementId(section: HomeSection, repeatIndex: number) {
-  const categoryId = section.context?.categoryId ?? "all";
+  const placementScope =
+    section.key === "monthly-category"
+      ? `slot-${section.insertAfterReviewCount ?? "unpositioned"}`
+      : (section.context?.categoryId ?? "all");
   const repeatSuffix = repeatIndex ? `-repeat-${repeatIndex}` : "";
-  return `home-section-${section.key}-${categoryId}${repeatSuffix}`;
+  return `home-section-${section.key}-${placementScope}${repeatSuffix}`;
 }
 
 function monthlyRailCategories(categories: CategoryOption[], selectedCategoryId?: string | null) {

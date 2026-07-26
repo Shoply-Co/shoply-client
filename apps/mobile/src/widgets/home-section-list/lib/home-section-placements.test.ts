@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { HomeSection } from "@/shared/api/generated/shoply";
 import type { CategoryOption } from "@/entities/catalog";
 import type { ReviewSummary } from "@/entities/review";
-import { createHomeSectionPlacements, createMonthlyCategoryRails } from "./home-section-placements";
+import {
+  createHomeReviewRailExclusions,
+  createHomeSectionPlacements,
+  createMonthlyCategoryRails,
+  eligibleHomeReviewRailReviews,
+  homeSectionCategoryId
+} from "./home-section-placements";
 
 const sections = [
   section("hot-reviews", 6),
@@ -72,14 +78,10 @@ describe("createMonthlyCategoryRails", () => {
     }
   ];
 
-  it("uses every loaded subcategory for the all-category feed", () => {
+  it("creates a stable slot for every subcategory in category-tree order", () => {
     const rails = createMonthlyCategoryRails({
       categories,
-      loadedReviews: [
-        review("top-1", "tops"),
-        review("bottom-1", "bottoms"),
-        review("skin-1", "skincare")
-      ]
+      loadedReviews: [review("bottom-1", "bottoms")]
     });
 
     expect(rails.map((rail) => rail.section.context?.categoryName)).toEqual([
@@ -97,11 +99,11 @@ describe("createMonthlyCategoryRails", () => {
       loadedReviews: [review("top-1", "tops"), review("skin-1", "skincare")]
     });
 
-    expect(rails).toHaveLength(1);
-    expect(rails[0]?.section.context?.categoryId).toBe("tops");
+    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual(["tops", "bottoms"]);
+    expect(rails.map((rail) => rail.reviews.map((item) => item.id))).toEqual([["top-1"], []]);
   });
 
-  it("does not render subcategories without reviews and prioritizes the server category", () => {
+  it("collects available reviews without changing stable category-tree order", () => {
     const rails = createMonthlyCategoryRails({
       categories,
       loadedReviews: [review("top-1", "tops")],
@@ -112,14 +114,19 @@ describe("createMonthlyCategoryRails", () => {
       serverSectionReviews: [review("bottom-1", "bottoms")]
     });
 
-    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual(["bottoms", "tops"]);
-    expect(rails.flatMap((rail) => rail.reviews.map((item) => item.id))).toEqual([
-      "bottom-1",
-      "top-1"
+    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual([
+      "tops",
+      "bottoms",
+      "skincare"
+    ]);
+    expect(rails.map((rail) => rail.reviews.map((item) => item.id))).toEqual([
+      ["top-1"],
+      ["bottom-1"],
+      []
     ]);
   });
 
-  it("appends newly loaded categories without moving an existing rail", () => {
+  it("keeps every slot stable as more feed reviews load", () => {
     const initialRails = createMonthlyCategoryRails({
       categories,
       loadedReviews: [review("bottom-1", "bottoms")]
@@ -129,8 +136,91 @@ describe("createMonthlyCategoryRails", () => {
       loadedReviews: [review("bottom-1", "bottoms"), review("top-1", "tops")]
     });
 
-    expect(initialRails.map((rail) => rail.section.context?.categoryId)).toEqual(["bottoms"]);
-    expect(nextRails.map((rail) => rail.section.context?.categoryId)).toEqual(["bottoms", "tops"]);
+    const slots = (rails: typeof initialRails) =>
+      rails.map((rail) => [rail.section.context?.categoryId, rail.section.insertAfterReviewCount]);
+
+    expect(slots(initialRails)).toEqual([
+      ["tops", 20],
+      ["bottoms", 56],
+      ["skincare", 92]
+    ]);
+    expect(slots(nextRails)).toEqual(slots(initialRails));
+  });
+
+  it("uses a slot-based placement id when the placeholder category changes", () => {
+    const topsPlacement = createHomeSectionPlacements(
+      [
+        {
+          ...section("monthly-category", 20),
+          context: { categoryId: "tops", categoryName: "상의" }
+        }
+      ],
+      20
+    )[0];
+    const bottomsPlacement = createHomeSectionPlacements(
+      [
+        {
+          ...section("monthly-category", 20),
+          context: { categoryId: "bottoms", categoryName: "하의" }
+        }
+      ],
+      20
+    )[0];
+
+    expect(topsPlacement?.id).toBe("home-section-monthly-category-slot-20");
+    expect(bottomsPlacement?.id).toBe(topsPlacement?.id);
+  });
+});
+
+describe("home review rail resolution", () => {
+  it("uses a generated section category before the selected home category", () => {
+    expect(
+      homeSectionCategoryId(
+        {
+          ...section("monthly-category", 56),
+          context: { categoryId: "skincare", categoryName: "스킨케어" }
+        },
+        "fashion"
+      )
+    ).toBe("skincare");
+  });
+
+  it("removes feed duplicates and hides a rail without enough unique reviews", () => {
+    const reviews = [
+      review("feed-review", "tops"),
+      review("rail-review", "tops"),
+      review("rail-review", "tops")
+    ];
+
+    expect(eligibleHomeReviewRailReviews(reviews, ["feed-review"], 2)).toEqual([]);
+    expect(
+      eligibleHomeReviewRailReviews(reviews, ["feed-review"], 1).map((item) => item.id)
+    ).toEqual(["rail-review"]);
+  });
+
+  it("uses each rail's feed prefix and only carries cross-category exclusions when requested", () => {
+    expect(
+      createHomeReviewRailExclusions(
+        ["feed-1", "feed-2", "feed-3", "feed-4"],
+        [
+          {
+            sectionId: "hot",
+            feedPrefixReviewCount: 1,
+            carryResolvedReviewIdsForward: true
+          },
+          { sectionId: "monthly-tops", feedPrefixReviewCount: 2 },
+          { sectionId: "monthly-bottoms", feedPrefixReviewCount: 4 }
+        ],
+        {
+          hot: ["hot-1", "shared"],
+          "monthly-tops": ["tops-1", "shared"]
+        }
+      )
+    ).toEqual({
+      hot: ["feed-1"],
+      "monthly-tops": ["feed-1", "feed-2", "hot-1", "shared"],
+      "monthly-bottoms": ["feed-1", "feed-2", "feed-3", "feed-4", "hot-1", "shared"]
+    });
   });
 });
 

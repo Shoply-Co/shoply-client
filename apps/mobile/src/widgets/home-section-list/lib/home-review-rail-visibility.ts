@@ -2,6 +2,7 @@ export interface HomeReviewRailVisibilityEntry {
   id: string;
   index: number;
   mediaHeight: number;
+  mediaOffset?: number;
 }
 
 export interface HomeReviewRailItemLayout {
@@ -36,7 +37,7 @@ export function visibleHomeReviewRailIds({
     const layout = getLayout(entry.index);
     if (!layout || entry.mediaHeight <= 0) continue;
 
-    const bandStart = layout.y;
+    const bandStart = layout.y + Math.max(0, entry.mediaOffset ?? 0);
     const bandEnd = bandStart + entry.mediaHeight;
     const visibleHeight = Math.min(bandEnd, viewportEnd) - Math.max(bandStart, adjustedOffset);
 

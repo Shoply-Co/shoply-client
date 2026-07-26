@@ -27,12 +27,15 @@ import {
   getReviewTileItemType,
   getReviewTileMediaDescriptor,
   PurchaseVerificationBadge,
+  RecentlyViewedReviewOverlay,
   ReviewTile,
   ReviewVideoTileSurface,
   setReviewDetailFeedContext,
   type ReviewSummary,
   useHomeReviews,
   useHomeSection,
+  useReviewListFilterSkeleton,
+  useReviewTileCohortReadiness,
   useReviewTileVideoPreview,
   useReviewTileViewabilityRefresh,
   useReviewActivityState
@@ -41,10 +44,35 @@ import { useSession } from "@/app/providers/session-provider";
 import { ShoplyHomeWordmark } from "@/shared/ui/brand";
 import { useScrollResponsiveChrome } from "@/shared/ui/scroll-responsive-chrome";
 import { captureActionEventsQuietly } from "@/features/event-capture";
+import { useRecentlyViewedReviewIds } from "@/features/review-recently-viewed";
+import {
+  readHomeCategoryPreference,
+  resolveAvailableHomeCategoryPreference,
+  writeHomeCategoryPreference
+} from "@/features/home-category-preference";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { formatWon } from "@/shared/lib/money";
 import type { HomeSection } from "@/shared/api/generated/shoply";
-import { createHomeSectionPlacements } from "./lib/home-section-placements";
+import {
+  createHomeReviewRailExclusions,
+  createHomeSectionPlacements,
+  createMonthlyCategoryRails,
+  eligibleHomeReviewRailReviews,
+  homeSectionCategoryId,
+  homeSectionPlacementId,
+  type HomeReviewRailExclusionScope,
+  type MonthlyCategoryRail
+} from "./lib/home-section-placements";
+import {
+  discardDownstreamHomeCategoryRailReviewIds,
+  homeCategoryRailCandidateOffset,
+  homeCategoryRailCandidateStartIndex,
+  homeCategoryRailScheduledSlotCount,
+  homeCategoryRailTailSlotIndexes,
+  withHomeCategoryRailSlotResolution,
+  type HomeCategoryRailSlotResolution,
+  type HomeCategoryRailSlotResolutions
+} from "./lib/home-category-rail-queue";
 import { homeSectionFeedItems, type HomeSectionFeedItem } from "./lib/home-section-feed-items";
 import { visibleHomeReviewRailIds } from "./lib/home-review-rail-visibility";
 
@@ -61,7 +89,10 @@ interface HomeSectionListProps {
 }
 
 const CATEGORY_CHIP_SKELETON_WIDTHS = [56, 56, 56, 70, 56];
-const HOME_INITIAL_REVIEW_COUNT = 8;
+const HOME_INITIAL_MEDIA_COHORT_COUNT = 6;
+const HOME_FILTER_MEDIA_TIMEOUT_MS = 900;
+const HOME_RAIL_INITIAL_MEDIA_COHORT_COUNT = 3;
+const HOME_RAIL_MEDIA_OFFSET = 52;
 const HOME_SECTION_VIEWABILITY_CONFIG = {
   itemVisiblePercentThreshold: 1,
   minimumViewTime: 0
@@ -120,12 +151,13 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
   const { width: windowWidth } = useWindowDimensions();
   const screenIsFocused = useIsFocused();
   const { user } = useSession();
+  const recentlyViewedReviewIds = useRecentlyViewedReviewIds(user?.id);
   const navigation = useNavigation<any>();
   const listRef = useRef<FlashListRef<HomeFeedItem>>(null);
   const pendingScrollTopRef = useRef(false);
   const feedScrollOffsetRef = useRef(0);
   const impressedReviewIdsRef = useRef(new Set<string>());
-  const [selectedCategoryId, setSelectedCategoryId] = useState("recommended");
+  const [selectedCategoryId, setSelectedCategoryId] = useState(readHomeCategoryPreference);
   const [refreshSeedsByCategory, setRefreshSeedsByCategory] = useState<Record<string, string>>(
     () => ({
       recommended: DEFAULT_HOME_REVIEWS_REFRESH_SEED
@@ -135,6 +167,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
   const categoryOptions = categoryQuery.data ?? [];
   const activityQuery = useReviewActivityState(Boolean(user));
   const [pullRefreshing, setPullRefreshing] = useState(false);
+  const [listHeaderHeight, setListHeaderHeight] = useState(0);
   const [activeReviewRailSectionIds, setActiveReviewRailSectionIds] = useState<ReadonlySet<string>>(
     new Set()
   );
@@ -142,7 +175,18 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
   const [activatedHomeSectionIds, setActivatedHomeSectionIds] = useState<ReadonlySet<string>>(
     new Set()
   );
+  const [resolvedReviewIdsByRail, setResolvedReviewIdsByRail] = useState<Record<string, string[]>>(
+    {}
+  );
+  const [monthlyCategoryRailQueue, setMonthlyCategoryRailQueue] = useState<{
+    identity: string;
+    resolutions: HomeCategoryRailSlotResolutions;
+  }>({
+    identity: "",
+    resolutions: {}
+  });
   const pullRefreshSawFetchRef = useRef(false);
+  const pullRefreshCategoryIdRef = useRef<string | null>(null);
   const categoryTabs = useMemo(
     () => [
       { id: "recommended", name: "추천", slug: "recommended", serverId: null },
@@ -155,8 +199,12 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     ],
     [categoryOptions]
   );
-  const selectedCategory =
-    categoryTabs.find((item) => item.id === selectedCategoryId) ?? categoryTabs[0];
+  const selectedCategory = categoryTabs.find((item) => item.id === selectedCategoryId) ?? {
+    id: selectedCategoryId,
+    name: selectedCategoryId,
+    slug: selectedCategoryId,
+    serverId: selectedCategoryId === "recommended" ? null : selectedCategoryId
+  };
   const refreshSeed =
     refreshSeedsByCategory[selectedCategory.id] ?? refreshSeedsByCategory.recommended ?? "stable";
   const {
@@ -166,13 +214,27 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     isPending,
     isPlaceholderData,
     isFetchingNextPage,
+    isFetchNextPageError,
     hasNextPage,
     fetchNextPage,
     refetch
   } = useHomeReviews(selectedCategory.serverId, refreshSeed, user?.id);
   const reviews = serverReviews ?? [];
-  const showGridSkeleton =
-    isPending || (isPlaceholderData && !pullRefreshing && !isFetchingNextPage);
+  const refreshingCurrentCategory =
+    pullRefreshing && pullRefreshCategoryIdRef.current === selectedCategory.id;
+  const showGridSkeleton = !refreshingCurrentCategory && (isPending || isPlaceholderData);
+
+  useEffect(() => {
+    if (selectedCategoryId === "recommended" || categoryQuery.isPending || categoryQuery.isError) {
+      return;
+    }
+    const resolvedCategoryId = resolveAvailableHomeCategoryPreference(
+      selectedCategoryId,
+      categoryOptions.map((category) => category.id)
+    );
+    if (resolvedCategoryId === selectedCategoryId) return;
+    setSelectedCategoryId(writeHomeCategoryPreference(resolvedCategoryId));
+  }, [categoryOptions, categoryQuery.isError, categoryQuery.isPending, selectedCategoryId]);
 
   const scrollToFeedTop = useCallback((animated = false) => {
     pendingScrollTopRef.current = true;
@@ -201,6 +263,13 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
   useEffect(() => {
     if (!pullRefreshing) {
       pullRefreshSawFetchRef.current = false;
+      pullRefreshCategoryIdRef.current = null;
+      return;
+    }
+    if (pullRefreshCategoryIdRef.current !== selectedCategory.id) {
+      pullRefreshSawFetchRef.current = false;
+      pullRefreshCategoryIdRef.current = null;
+      setPullRefreshing(false);
       return;
     }
     if (isFetching && !isFetchingNextPage) {
@@ -210,8 +279,9 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     if (pullRefreshSawFetchRef.current) {
       setPullRefreshing(false);
       pullRefreshSawFetchRef.current = false;
+      pullRefreshCategoryIdRef.current = null;
     }
-  }, [isFetching, isFetchingNextPage, pullRefreshing]);
+  }, [isFetching, isFetchingNextPage, pullRefreshing, selectedCategory.id]);
 
   const displayedReviews = useMemo(
     () =>
@@ -221,8 +291,19 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
       })),
     [activityQuery.data, reviews]
   );
+  const initialMediaCohort = useReviewTileCohortReadiness({
+    enabled: screenIsFocused && !showGridSkeleton && displayedReviews.length > 0,
+    initialItemCount: HOME_INITIAL_MEDIA_COHORT_COUNT,
+    reviews: displayedReviews,
+    timeoutMs: HOME_FILTER_MEDIA_TIMEOUT_MS
+  });
+  const filterTransitioning = useReviewListFilterSkeleton(selectedCategory.id, {
+    ready: !showGridSkeleton && initialMediaCohort.revealed
+  });
   const videoPreview = useReviewTileVideoPreview({
-    enabled: screenIsFocused,
+    enabled: screenIsFocused && !filterTransitioning && initialMediaCohort.revealed,
+    mountEnabled: screenIsFocused,
+    initialMountItemCount: HOME_INITIAL_MEDIA_COHORT_COUNT,
     preserveVisibleRangeWhenEmpty: true,
     reviews: displayedReviews,
     prewarmItemCount: 2
@@ -232,13 +313,75 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     [displayedReviews]
   );
   useReviewTileViewabilityRefresh(listRef, previewDataIdentity, videoPreview.resetViewableItems);
-  const railExcludedReviewIds = useMemo(
-    () => displayedReviews.slice(0, HOME_INITIAL_REVIEW_COUNT).map((review) => review.id),
+  const feedReviewIds = useMemo(
+    () => displayedReviews.map((review) => review.id),
     [displayedReviews]
+  );
+  const monthlyCategoryRails = useMemo(() => {
+    const serverSection = HOME_LAZY_SECTIONS.find((section) => section.key === "monthly-category");
+    return createMonthlyCategoryRails({
+      categories: categoryOptions,
+      loadedReviews: displayedReviews,
+      selectedCategoryId: selectedCategory.serverId,
+      serverSection
+    });
+  }, [categoryOptions, displayedReviews, selectedCategory.serverId]);
+  const monthlyCategoryRailCandidateIdentity = useMemo(
+    () =>
+      monthlyCategoryRails
+        .map((rail) => rail.section.context?.categoryId ?? "uncategorized")
+        .join("|"),
+    [monthlyCategoryRails]
+  );
+  const monthlyCategoryRailQueueIdentity = `${selectedCategory.id}|${refreshSeed}|${monthlyCategoryRailCandidateIdentity}`;
+  const monthlyCategoryRailSlotResolutions =
+    monthlyCategoryRailQueue.identity === monthlyCategoryRailQueueIdentity
+      ? monthlyCategoryRailQueue.resolutions
+      : {};
+  const scheduledMonthlyCategoryRailSlotCount = homeCategoryRailScheduledSlotCount(
+    monthlyCategoryRailSlotResolutions,
+    monthlyCategoryRails.length
+  );
+  const scheduledMonthlyCategoryRails = useMemo(
+    () => monthlyCategoryRails.slice(0, scheduledMonthlyCategoryRailSlotCount),
+    [monthlyCategoryRails, scheduledMonthlyCategoryRailSlotCount]
+  );
+  const homeSections = useMemo(
+    () =>
+      HOME_LAZY_SECTIONS.flatMap((section) => {
+        if (section.key !== "monthly-category") return [section];
+        if (!monthlyCategoryRails.length) return [section];
+        return scheduledMonthlyCategoryRails.map((rail) => rail.section);
+      }),
+    [monthlyCategoryRails.length, scheduledMonthlyCategoryRails]
+  );
+  const feedTerminal = hasNextPage === false || isFetchNextPageError;
+  const tailMonthlyCategoryRailSlotIndexes = useMemo(
+    () =>
+      homeCategoryRailTailSlotIndexes(
+        scheduledMonthlyCategoryRails.map((rail) => rail.section.insertAfterReviewCount ?? 0),
+        displayedReviews.length,
+        monthlyCategoryRailSlotResolutions,
+        feedTerminal
+      ),
+    [
+      displayedReviews.length,
+      feedTerminal,
+      monthlyCategoryRailSlotResolutions,
+      scheduledMonthlyCategoryRails
+    ]
+  );
+  const tailMonthlyCategoryRailSections = useMemo(
+    () =>
+      tailMonthlyCategoryRailSlotIndexes.flatMap((slotIndex) => {
+        const rail = scheduledMonthlyCategoryRails[slotIndex];
+        return rail ? [rail.section] : [];
+      }),
+    [scheduledMonthlyCategoryRails, tailMonthlyCategoryRailSlotIndexes]
   );
 
   const feedItems = useMemo<HomeFeedItem[]>(() => {
-    const placements = createHomeSectionPlacements(HOME_LAZY_SECTIONS, displayedReviews.length);
+    const placements = createHomeSectionPlacements(homeSections, displayedReviews.length);
     const placementsByReviewCount = placements.reduce((groups, placement) => {
       const group = groups.get(placement.insertAfterReviewCount) ?? [];
       group.push(placement);
@@ -252,8 +395,129 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
         items.push(...homeSectionFeedItems(placement));
       }
     });
+    const tailPlacements = createHomeSectionPlacements(
+      tailMonthlyCategoryRailSections,
+      Number.MAX_SAFE_INTEGER
+    );
+    items.push(...tailPlacements.flatMap((placement) => homeSectionFeedItems(placement)));
     return items;
-  }, [displayedReviews]);
+  }, [displayedReviews, homeSections, tailMonthlyCategoryRailSections]);
+  const reviewRailExclusionScopes = useMemo<HomeReviewRailExclusionScope[]>(
+    () =>
+      feedItems.flatMap((item) =>
+        item.type === "home-section" &&
+        (item.section.key === "hot-reviews" || item.section.key === "monthly-category")
+          ? [
+              {
+                sectionId: item.id,
+                feedPrefixReviewCount: item.section.insertAfterReviewCount ?? 0,
+                carryResolvedReviewIdsForward: item.section.key === "hot-reviews"
+              }
+            ]
+          : []
+      ),
+    [feedItems]
+  );
+  const excludedReviewIdsByRail = useMemo(
+    () =>
+      createHomeReviewRailExclusions(
+        feedReviewIds,
+        reviewRailExclusionScopes,
+        resolvedReviewIdsByRail
+      ),
+    [feedReviewIds, resolvedReviewIdsByRail, reviewRailExclusionScopes]
+  );
+  const monthlyCategoryRailSlotIndexBySectionId = useMemo(
+    () =>
+      new Map(
+        monthlyCategoryRails.map((rail, index) => [homeSectionPlacementId(rail.section), index])
+      ),
+    [monthlyCategoryRails]
+  );
+  const recordResolvedRailReviews = useCallback((sectionId: string, reviewIds: string[]) => {
+    setResolvedReviewIdsByRail((current) =>
+      sameStringArray(current[sectionId], reviewIds)
+        ? current
+        : { ...current, [sectionId]: reviewIds }
+    );
+  }, []);
+  const recordMonthlyCategoryRailSlotResolution = useCallback(
+    (slotIndex: number, resolution: HomeCategoryRailSlotResolution) => {
+      const currentResolution = monthlyCategoryRailSlotResolutions[slotIndex];
+      const resolutionChanged =
+        currentResolution?.status !== resolution.status ||
+        currentResolution?.selectedCategoryId !== resolution.selectedCategoryId ||
+        !sameStringArray(currentResolution?.consumedCategoryIds, resolution.consumedCategoryIds);
+      if (resolutionChanged) {
+        setResolvedReviewIdsByRail((current) =>
+          discardDownstreamHomeCategoryRailReviewIds(
+            current,
+            monthlyCategoryRailSlotIndexBySectionId,
+            slotIndex
+          )
+        );
+      }
+      setMonthlyCategoryRailQueue((current) => {
+        const currentResolutions =
+          current.identity === monthlyCategoryRailQueueIdentity ? current.resolutions : {};
+        const currentResolution = currentResolutions[slotIndex];
+        if (
+          current.identity === monthlyCategoryRailQueueIdentity &&
+          currentResolution?.status === resolution.status &&
+          currentResolution?.selectedCategoryId === resolution.selectedCategoryId &&
+          sameStringArray(currentResolution.consumedCategoryIds, resolution.consumedCategoryIds)
+        ) {
+          return current;
+        }
+        return {
+          identity: monthlyCategoryRailQueueIdentity,
+          resolutions: withHomeCategoryRailSlotResolution(currentResolutions, slotIndex, resolution)
+        };
+      });
+    },
+    [
+      monthlyCategoryRailQueueIdentity,
+      monthlyCategoryRailSlotIndexBySectionId,
+      monthlyCategoryRailSlotResolutions
+    ]
+  );
+
+  useEffect(() => {
+    setResolvedReviewIdsByRail({});
+  }, [refreshSeed, selectedCategory.id]);
+
+  const monthlyCategoryRailSlotIndexByPosition = useMemo(
+    () =>
+      new Map(
+        monthlyCategoryRails.map((rail, index) => [
+          rail.section.insertAfterReviewCount ?? -1,
+          index
+        ])
+      ),
+    [monthlyCategoryRails]
+  );
+  const railResolutionIdentity = useMemo(
+    () =>
+      Object.entries(resolvedReviewIdsByRail)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([sectionId, reviewIds]) => `${sectionId}:${reviewIds.join(",")}`)
+        .join("|"),
+    [resolvedReviewIdsByRail]
+  );
+  const monthlyCategoryRailResolutionIdentity = useMemo(
+    () =>
+      Object.entries(monthlyCategoryRailSlotResolutions)
+        .sort(([left], [right]) => Number(left) - Number(right))
+        .map(
+          ([slotIndex, resolution]) =>
+            `${slotIndex}:${resolution.status}:${resolution.consumedCategoryIds.join(",")}:${
+              resolution.selectedCategoryId ?? "empty"
+            }`
+        )
+        .join("|"),
+    [monthlyCategoryRailSlotResolutions]
+  );
+
   const reviewRailMediaHeight =
     Math.min(176, Math.max(138, Math.round(windowWidth * 0.44))) * (4 / 3);
   const reviewRailLayoutEntries = useMemo(
@@ -261,13 +525,21 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
       feedItems.flatMap((item, index) =>
         item.type === "home-section" &&
         (item.section.key === "hot-reviews" || item.section.key === "monthly-category")
-          ? [{ id: item.id, index, mediaHeight: reviewRailMediaHeight }]
+          ? [
+              {
+                id: item.id,
+                index,
+                mediaHeight: reviewRailMediaHeight,
+                mediaOffset: HOME_RAIL_MEDIA_OFFSET
+              }
+            ]
           : []
       ),
     [feedItems, reviewRailMediaHeight]
   );
   const updateActiveReviewRails = useCallback(
     (absoluteScrollOffset?: number) => {
+      if (filterTransitioning) return;
       const list = listRef.current;
       if (!list) return;
       const nextActiveSectionIds = visibleHomeReviewRailIds({
@@ -281,7 +553,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
         sameStringSet(current, nextActiveSectionIds) ? current : nextActiveSectionIds
       );
     },
-    [reviewRailLayoutEntries]
+    [filterTransitioning, reviewRailLayoutEntries]
   );
 
   useEffect(() => {
@@ -293,14 +565,12 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
 
   const onViewableSectionsChanged = useCallback(
     (info: { viewableItems: ViewToken<HomeFeedItem>[] }) => {
+      if (filterTransitioning) return;
       const nextWarmSectionIds = new Set(
         info.viewableItems.flatMap((token) => {
           if (!token.isViewable) return [];
           if (token.item.type === "home-section") return [token.item.id];
-          if (
-            token.item.type === "home-section-heading" ||
-            token.item.type === "home-section-warm-sentinel"
-          ) {
+          if (token.item.type === "home-section-warm-sentinel") {
             return [token.item.sectionId];
           }
           return [];
@@ -317,7 +587,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
       }
       updateActiveReviewRails();
     },
-    [updateActiveReviewRails]
+    [filterTransitioning, updateActiveReviewRails]
   );
 
   const onViewableReviewPreviewsChanged = useCallback(
@@ -341,6 +611,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
   );
   const onViewableReviewImpressionsChanged = useCallback(
     (info: { viewableItems: ViewToken<HomeFeedItem>[] }) => {
+      if (filterTransitioning) return;
       const newImpressions = info.viewableItems
         .filter(
           (token): token is ViewToken<Extract<HomeFeedItem, { type: "review" }>> =>
@@ -367,7 +638,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
         });
       captureActionEventsQuietly(newImpressions);
     },
-    [selectedCategory.serverId]
+    [filterTransitioning, selectedCategory.serverId]
   );
   const viewabilityConfigCallbackPairs = useMemo<
     NonNullable<FlashListProps<HomeFeedItem>["viewabilityConfigCallbackPairs"]>
@@ -395,7 +666,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
   );
 
   const selectCategory = (categoryId: string) => {
-    if (categoryId === selectedCategory.id) {
+    if (categoryId === selectedCategoryId) {
       scrollToFeedTop(true);
       return;
     }
@@ -403,7 +674,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     setActiveReviewRailSectionIds(new Set());
     setWarmHomeSectionIds(new Set());
     setActivatedHomeSectionIds(new Set());
-    setSelectedCategoryId(categoryId);
+    setSelectedCategoryId(writeHomeCategoryPreference(categoryId));
     setRefreshSeedsByCategory((current) =>
       current[categoryId] ? current : { ...current, [categoryId]: createFeedRefreshSeed() }
     );
@@ -455,7 +726,9 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
           ...activeReviewRailSectionIds
         ].join(":")}|${[...warmHomeSectionIds].join(":")}|${[...activatedHomeSectionIds].join(
           ":"
-        )}`}
+        )}|${[...recentlyViewedReviewIds].join(":")}|${
+          initialMediaCohort.revealed ? "media-ready" : "media-preparing"
+        }|${filterTransitioning ? "filter-hidden" : "filter-visible"}|${railResolutionIdentity}|${monthlyCategoryRailResolutionIdentity}`}
         keyExtractor={(item) => (item.type === "review" ? item.review.id : item.id)}
         drawDistance={900}
         getItemType={(item) => {
@@ -481,7 +754,13 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
         }}
         scrollEventThrottle={32}
         ListHeaderComponent={
-          <View style={[styles.headerWrap, { paddingTop: insets.top + 8 }]}>
+          <View
+            onLayout={(event) => {
+              const nextHeight = event.nativeEvent.layout.height;
+              setListHeaderHeight((current) => (current === nextHeight ? current : nextHeight));
+            }}
+            style={[styles.headerWrap, { paddingTop: insets.top + 8 }]}
+          >
             <View style={styles.brandRow}>
               <ShoplyHomeWordmark />
             </View>
@@ -495,6 +774,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
                   key={item.id}
                   label={item.name}
                   selected={selectedCategory.id === item.id}
+                  selectedVariant="solid"
                   onPress={() => selectCategory(item.id)}
                   style={{ borderRadius: theme.semantic.radius.lg }}
                 />
@@ -504,7 +784,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
           </View>
         }
         ListFooterComponent={
-          isError && !displayedReviews.length ? (
+          filterTransitioning ? null : isError && !displayedReviews.length ? (
             <StatePanel
               title="리뷰를 불러오지 못했어요"
               body="매거진을 둘러보거나 잠시 후 다시 시도해주세요."
@@ -515,50 +795,104 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
             />
           ) : displayedReviews.length ? (
             <View style={styles.footerSpacer}>
-              {isFetchingNextPage ? (
+              {isFetchNextPageError ? (
+                <View style={styles.paginationRetry}>
+                  <ShoplyText variant="bodyMd" color="textMuted">
+                    다음 리뷰를 불러오지 못했어요.
+                  </ShoplyText>
+                  <Button
+                    label="다시 시도"
+                    variant="tertiary"
+                    onPress={() => {
+                      void fetchNextPage();
+                    }}
+                  />
+                </View>
+              ) : isFetchingNextPage ? (
                 <ActivityIndicator color={theme.semantic.color.primary} />
               ) : null}
             </View>
           ) : null
         }
-        renderItem={({ item }) =>
-          item.type === "review" ? (
-            <ReviewTile
-              review={item.review}
-              columns={2}
-              viewerUserId={user?.id}
-              videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.review.id)}
-              videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.review.id)}
-              onPress={() => openReviewDetail(item.review.id, item.reviewIndex)}
-            />
-          ) : item.type === "home-section-heading" ? (
-            <HomeSectionHeading section={item.section} />
-          ) : item.type === "home-section-warm-sentinel" ? (
-            <View style={styles.railWarmSentinel} />
-          ) : (
-            <HomeMixedSection
-              active={screenIsFocused && activeReviewRailSectionIds.has(item.id)}
-              warm={
-                screenIsFocused &&
-                (warmHomeSectionIds.has(item.id) || activeReviewRailSectionIds.has(item.id))
-              }
-              enabled={activatedHomeSectionIds.has(item.id)}
-              section={item.section}
-              categoryId={selectedCategory.serverId}
-              viewerUserId={user?.id}
-              refreshSeed={refreshSeed}
-              excludedReviewIds={railExcludedReviewIds}
-              renderDiscovery={renderDiscovery}
-              onOpenReview={(reviewId, index, railReviews) =>
-                openRailReviewDetail(reviewId, index, railReviews, item.id)
-              }
-            />
-          )
-        }
+        renderItem={({ item }) => {
+          const categoryRailSlotIndex =
+            item.type === "home-section" && item.section.key === "monthly-category"
+              ? monthlyCategoryRailSlotIndexByPosition.get(
+                  item.section.insertAfterReviewCount ?? -1
+                )
+              : undefined;
+          const categoryRailCandidateStartIndex =
+            categoryRailSlotIndex === undefined
+              ? null
+              : homeCategoryRailCandidateStartIndex(
+                  categoryRailSlotIndex,
+                  monthlyCategoryRailSlotResolutions,
+                  monthlyCategoryRails.length
+                );
+
+          return (
+            <View
+              accessibilityElementsHidden={filterTransitioning}
+              importantForAccessibility={filterTransitioning ? "no-hide-descendants" : "auto"}
+              pointerEvents={filterTransitioning ? "none" : "auto"}
+              style={styles.feedItemGate}
+            >
+              {item.type === "review" ? (
+                <ReviewTile
+                  review={item.review}
+                  columns={2}
+                  viewerUserId={user?.id}
+                  recentlyViewed={recentlyViewedReviewIds.has(item.review.id)}
+                  videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.review.id)}
+                  videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.review.id)}
+                  onMediaReady={initialMediaCohort.markReviewMediaTerminal}
+                  onPress={() => openReviewDetail(item.review.id, item.reviewIndex)}
+                />
+              ) : item.type === "home-section-warm-sentinel" ? (
+                <View style={styles.railWarmSentinel} />
+              ) : (
+                <HomeMixedSection
+                  sectionId={item.id}
+                  active={
+                    screenIsFocused &&
+                    !filterTransitioning &&
+                    activeReviewRailSectionIds.has(item.id)
+                  }
+                  warm={
+                    screenIsFocused &&
+                    !filterTransitioning &&
+                    (warmHomeSectionIds.has(item.id) || activeReviewRailSectionIds.has(item.id))
+                  }
+                  enabled={!filterTransitioning && activatedHomeSectionIds.has(item.id)}
+                  section={item.section}
+                  categoryId={selectedCategory.serverId}
+                  categoryRailCandidates={monthlyCategoryRails}
+                  categoryRailCandidateStartIndex={categoryRailCandidateStartIndex}
+                  categoryRailSlotResolution={
+                    categoryRailSlotIndex === undefined
+                      ? undefined
+                      : monthlyCategoryRailSlotResolutions[categoryRailSlotIndex]
+                  }
+                  categoryRailSlotIndex={categoryRailSlotIndex}
+                  viewerUserId={user?.id}
+                  recentlyViewedReviewIds={recentlyViewedReviewIds}
+                  refreshSeed={refreshSeed}
+                  excludedReviewIds={excludedReviewIdsByRail[item.id] ?? []}
+                  renderDiscovery={renderDiscovery}
+                  onCategoryRailSlotResolved={recordMonthlyCategoryRailSlotResolution}
+                  onReviewsResolved={recordResolvedRailReviews}
+                  onOpenReview={(reviewId, index, railReviews) =>
+                    openRailReviewDetail(reviewId, index, railReviews, item.id)
+                  }
+                />
+              )}
+            </View>
+          );
+        }}
         ListEmptyComponent={
           showGridSkeleton || (isFetching && !displayedReviews.length) ? (
-            <ReviewGridSkeleton columns={2} count={8} />
-          ) : isError ? (
+            <HomeReviewGridSkeleton />
+          ) : filterTransitioning ? null : isError ? (
             <StatePanel
               title="리뷰를 불러오지 못했어요"
               body="잠시 후 다시 시도해주세요."
@@ -575,9 +909,10 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
           )
         }
         contentContainerStyle={styles.listContent}
-        refreshing={pullRefreshing}
+        refreshing={refreshingCurrentCategory}
         onRefresh={() => {
           pullRefreshSawFetchRef.current = false;
+          pullRefreshCategoryIdRef.current = selectedCategory.id;
           setPullRefreshing(true);
           setRefreshSeedsByCategory((current) => ({
             ...current,
@@ -585,7 +920,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
           }));
         }}
         onEndReached={() => {
-          if (hasNextPage && !isFetchingNextPage) {
+          if (!filterTransitioning && hasNextPage && !isFetchingNextPage && !isFetchNextPageError) {
             void fetchNextPage();
           }
         }}
@@ -599,56 +934,130 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
         }}
         scrollIndicatorInsets={{ bottom: 108 }}
       />
+      {filterTransitioning && !showGridSkeleton ? (
+        <View
+          accessible
+          accessibilityLabel="리뷰 불러오는 중"
+          accessibilityLiveRegion="polite"
+          accessibilityRole="progressbar"
+          pointerEvents="box-only"
+          style={[
+            styles.homeFilterSkeletonOverlay,
+            {
+              backgroundColor: theme.semantic.color.background,
+              top: listHeaderHeight
+            }
+          ]}
+        >
+          <HomeReviewGridSkeleton />
+        </View>
+      ) : null}
     </View>
   );
 }
 
 function HomeSectionHeading({ section }: { section: HomeSection }) {
   return (
-    <View style={styles.railHeadingSection}>
-      <View style={styles.railHeading}>
-        <ShoplyText variant="titleLg">{section.title}</ShoplyText>
-        {section.subtitle ? (
-          <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-            {section.subtitle}
-          </ShoplyText>
-        ) : null}
-      </View>
+    <View style={[styles.railHeading, styles.railInlineHeading]}>
+      <ShoplyText variant="titleLg">{section.title}</ShoplyText>
+      {section.subtitle ? (
+        <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
+          {section.subtitle}
+        </ShoplyText>
+      ) : null}
     </View>
   );
 }
 
-function HomeMixedSection({
+interface HomeMixedSectionProps {
+  sectionId: string;
+  active: boolean;
+  warm: boolean;
+  enabled: boolean;
+  section: HomeSection;
+  categoryId?: string | null;
+  categoryRailCandidates: MonthlyCategoryRail[];
+  categoryRailCandidateStartIndex: number | null;
+  categoryRailSlotResolution?: HomeCategoryRailSlotResolution;
+  categoryRailSlotIndex?: number;
+  viewerUserId?: string | null;
+  recentlyViewedReviewIds: ReadonlySet<string>;
+  refreshSeed?: string;
+  excludedReviewIds: string[];
+  renderDiscovery?: HomeSectionListProps["renderDiscovery"];
+  onCategoryRailSlotResolved: (
+    slotIndex: number,
+    resolution: HomeCategoryRailSlotResolution
+  ) => void;
+  onReviewsResolved: (sectionId: string, reviewIds: string[]) => void;
+  onOpenReview: (reviewId: string, index: number, reviews: ReviewSummary[]) => void;
+}
+
+function HomeMixedSection(props: HomeMixedSectionProps) {
+  if (
+    props.section.key === "monthly-category" &&
+    props.categoryRailCandidates.length &&
+    props.categoryRailSlotIndex !== undefined
+  ) {
+    const candidateIdentity = props.categoryRailCandidates
+      .map((rail) => rail.section.context?.categoryId ?? "uncategorized")
+      .join("|");
+    return (
+      <HomeMonthlyCategoryRailSlot
+        key={`${props.sectionId}|${props.categoryRailCandidateStartIndex ?? "waiting"}|${
+          props.refreshSeed ?? "stable"
+        }|${candidateIdentity}`}
+        {...props}
+        categoryRailSlotIndex={props.categoryRailSlotIndex}
+      />
+    );
+  }
+
+  return <HomeStandardMixedSection {...props} />;
+}
+
+function HomeStandardMixedSection({
+  sectionId,
   active,
   warm,
   enabled,
   section,
   categoryId,
   viewerUserId,
+  recentlyViewedReviewIds,
   refreshSeed,
   excludedReviewIds,
   renderDiscovery,
+  onReviewsResolved,
   onOpenReview
-}: {
-  active: boolean;
-  warm: boolean;
-  enabled: boolean;
-  section: HomeSection;
-  categoryId?: string | null;
-  viewerUserId?: string | null;
-  refreshSeed?: string;
-  excludedReviewIds: string[];
-  renderDiscovery?: HomeSectionListProps["renderDiscovery"];
-  onOpenReview: (reviewId: string, index: number, reviews: ReviewSummary[]) => void;
-}) {
+}: HomeMixedSectionProps) {
   const needsRemoteReviews = section.key === "hot-reviews" || section.key === "monthly-category";
+  const resolvedCategoryId = homeSectionCategoryId(section, categoryId);
   const sectionQuery = useHomeSection(
     section.key,
-    categoryId,
+    resolvedCategoryId,
     refreshSeed,
     excludedReviewIds,
     enabled && needsRemoteReviews
   );
+  const reviews = eligibleHomeReviewRailReviews(
+    sectionQuery.data?.reviews ?? [],
+    excludedReviewIds
+  );
+  const reviewIds = reviews.map((review) => review.id);
+  const reviewIdsIdentity = reviewIds.join("|");
+
+  useEffect(() => {
+    if (!needsRemoteReviews || !enabled || !sectionQuery.isSuccess) return;
+    onReviewsResolved(sectionId, reviewIds);
+  }, [
+    enabled,
+    needsRemoteReviews,
+    onReviewsResolved,
+    reviewIdsIdentity,
+    sectionId,
+    sectionQuery.isSuccess
+  ]);
 
   if (section.key === "sponsor-slot") {
     return <SponsorPlaceholder />;
@@ -659,7 +1068,8 @@ function HomeMixedSection({
       <View style={styles.fullWidthSection}>{renderDiscovery({ categoryId })}</View>
     ) : null;
   }
-  if (!enabled || sectionQuery.isPending) return <HomeRailSkeleton />;
+  if (!enabled) return <HomeReviewRailReserve />;
+  if (sectionQuery.isPending) return <HomeRailSkeleton showHeading />;
   if (sectionQuery.isError) {
     return (
       <HomeRailRetry
@@ -670,7 +1080,6 @@ function HomeMixedSection({
     );
   }
   const resolvedSection = sectionQuery.data?.section ?? section;
-  const reviews = sectionQuery.data?.reviews ?? [];
   if (!reviews.length) return null;
   return (
     <HomeReviewRail
@@ -679,6 +1088,130 @@ function HomeMixedSection({
       section={resolvedSection}
       reviews={reviews}
       viewerUserId={viewerUserId}
+      recentlyViewedReviewIds={recentlyViewedReviewIds}
+      onOpenReview={onOpenReview}
+    />
+  );
+}
+
+function HomeMonthlyCategoryRailSlot({
+  sectionId,
+  active,
+  warm,
+  enabled,
+  categoryRailCandidates,
+  categoryRailCandidateStartIndex,
+  categoryRailSlotResolution,
+  categoryRailSlotIndex,
+  viewerUserId,
+  recentlyViewedReviewIds,
+  refreshSeed,
+  excludedReviewIds,
+  onCategoryRailSlotResolved,
+  onReviewsResolved,
+  onOpenReview
+}: HomeMixedSectionProps & { categoryRailSlotIndex: number }) {
+  const candidateOffset = homeCategoryRailCandidateOffset(categoryRailSlotResolution);
+  const candidateIndex =
+    categoryRailCandidateStartIndex === null
+      ? null
+      : categoryRailCandidateStartIndex + candidateOffset;
+  const candidate = candidateIndex === null ? undefined : categoryRailCandidates[candidateIndex];
+  const candidateCategoryId = candidate?.section.context?.categoryId;
+  const sectionQuery = useHomeSection(
+    "monthly-category",
+    candidateCategoryId,
+    refreshSeed,
+    excludedReviewIds,
+    enabled && Boolean(candidateCategoryId)
+  );
+  const reviews = eligibleHomeReviewRailReviews(
+    sectionQuery.data?.reviews ?? [],
+    excludedReviewIds
+  );
+  const reviewIds = reviews.map((review) => review.id);
+  const reviewIdsIdentity = reviewIds.join("|");
+  const consumedCategoryIds = useMemo(() => {
+    if (categoryRailCandidateStartIndex === null || candidateIndex === null) return [];
+    return categoryRailCandidates
+      .slice(categoryRailCandidateStartIndex, candidateIndex + 1)
+      .flatMap((rail) =>
+        rail.section.context?.categoryId ? [rail.section.context.categoryId] : []
+      );
+  }, [candidateIndex, categoryRailCandidateStartIndex, categoryRailCandidates]);
+  const consumedCategoryIdsIdentity = consumedCategoryIds.join("|");
+
+  useEffect(() => {
+    if (!enabled || !candidateCategoryId || candidateIndex === null || !sectionQuery.isSuccess) {
+      return;
+    }
+
+    if (reviews.length) {
+      onReviewsResolved(sectionId, reviewIds);
+      onCategoryRailSlotResolved(categoryRailSlotIndex, {
+        consumedCategoryIds,
+        selectedCategoryId: candidateCategoryId,
+        status: "selected"
+      });
+      return;
+    }
+
+    onReviewsResolved(sectionId, []);
+    if (candidateIndex + 1 < categoryRailCandidates.length) {
+      onCategoryRailSlotResolved(categoryRailSlotIndex, {
+        consumedCategoryIds,
+        selectedCategoryId: null,
+        status: "searching"
+      });
+      return;
+    }
+
+    onCategoryRailSlotResolved(categoryRailSlotIndex, {
+      consumedCategoryIds,
+      selectedCategoryId: null,
+      status: "exhausted"
+    });
+  }, [
+    candidateCategoryId,
+    candidateIndex,
+    categoryRailCandidates.length,
+    categoryRailSlotIndex,
+    consumedCategoryIdsIdentity,
+    enabled,
+    onCategoryRailSlotResolved,
+    onReviewsResolved,
+    reviewIdsIdentity,
+    sectionId,
+    sectionQuery.isSuccess
+  ]);
+
+  if (categoryRailCandidateStartIndex === null) return <HomeReviewRailReserve />;
+  if (!candidate) return null;
+  if (!enabled) return <HomeReviewRailReserve />;
+  if (sectionQuery.isPending) return <HomeRailSkeleton showHeading />;
+  if (sectionQuery.isError) {
+    return (
+      <HomeRailRetry
+        onRetry={() => {
+          void sectionQuery.refetch();
+        }}
+      />
+    );
+  }
+  if (!reviews.length) {
+    return candidateIndex !== null && candidateIndex + 1 < categoryRailCandidates.length ? (
+      <HomeRailSkeleton showHeading />
+    ) : null;
+  }
+
+  return (
+    <HomeReviewRail
+      active={active}
+      warm={warm}
+      section={sectionQuery.data?.section ?? candidate.section}
+      reviews={reviews}
+      viewerUserId={viewerUserId}
+      recentlyViewedReviewIds={recentlyViewedReviewIds}
       onOpenReview={onOpenReview}
     />
   );
@@ -690,6 +1223,7 @@ function HomeReviewRail({
   section,
   reviews,
   viewerUserId,
+  recentlyViewedReviewIds,
   onOpenReview
 }: {
   active: boolean;
@@ -697,6 +1231,7 @@ function HomeReviewRail({
   section: HomeSection;
   reviews: ReviewSummary[];
   viewerUserId?: string | null;
+  recentlyViewedReviewIds: ReadonlySet<string>;
   onOpenReview: (reviewId: string, index: number, reviews: ReviewSummary[]) => void;
 }) {
   const { width } = useWindowDimensions();
@@ -708,9 +1243,15 @@ function HomeReviewRail({
   const sourceSurface = section.key === "hot-reviews" ? "home_hot" : "home_monthly";
   const identity = useMemo(() => reviews.map((review) => review.id).join(":"), [reviews]);
   const previewDataIdentity = useMemo(() => getReviewTileDatasetIdentity(reviews), [reviews]);
+  const initialMediaCohort = useReviewTileCohortReadiness({
+    enabled: warm && reviews.length > 0,
+    initialItemCount: HOME_RAIL_INITIAL_MEDIA_COHORT_COUNT,
+    reviews
+  });
   const videoPreview = useReviewTileVideoPreview({
-    enabled: active,
+    enabled: active && initialMediaCohort.revealed,
     mountEnabled: warm,
+    initialMountItemCount: HOME_RAIL_INITIAL_MEDIA_COHORT_COUNT,
     reviews,
     prewarmItemCount: 1
   });
@@ -783,16 +1324,20 @@ function HomeReviewRail({
         review={item}
         width={cardWidth}
         viewerUserId={viewerUserId}
+        recentlyViewed={recentlyViewedReviewIds.has(item.id)}
         videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
         videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
+        onMediaReady={initialMediaCohort.markReviewMediaTerminal}
         onPress={() => onOpenReview(item.id, index, reviews)}
       />
     ),
     [
       cardWidth,
       onOpenReview,
+      recentlyViewedReviewIds,
       reviews,
       viewerUserId,
+      initialMediaCohort.markReviewMediaTerminal,
       videoPreview.activePreviewReviewIds,
       videoPreview.mountedPreviewReviewIds
     ]
@@ -808,13 +1353,16 @@ function HomeReviewRail({
 
   return (
     <View style={styles.railContentSection}>
+      <HomeSectionHeading section={section} />
       <FlashList
         ref={listRef}
         accessibilityLabel={`${section.title} 가로 목록`}
         data={reviews}
-        extraData={`${viewerUserId ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
-          ":"
-        )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
+        extraData={`${viewerUserId ?? "guest"}|${[...recentlyViewedReviewIds].join(":")}|${[
+          ...videoPreview.activePreviewReviewIds
+        ].join(":")}|${[...videoPreview.mountedPreviewReviewIds].join(":")}|${
+          initialMediaCohort.revealed ? "media-ready" : "media-preparing"
+        }`}
         keyExtractor={(review) => review.id}
         getItemType={getReviewTileItemType}
         renderItem={renderRailReview}
@@ -851,15 +1399,19 @@ function HomeReviewRailCard({
   review,
   width,
   viewerUserId,
+  recentlyViewed,
   videoPreviewActive,
   videoPreviewMounted,
+  onMediaReady,
   onPress
 }: {
   review: ReviewSummary;
   width: number;
   viewerUserId?: string | null;
+  recentlyViewed: boolean;
   videoPreviewActive: boolean;
   videoPreviewMounted: boolean;
+  onMediaReady?: (reviewId: string) => void;
   onPress: () => void;
 }) {
   const theme = useShoplyTheme();
@@ -873,11 +1425,26 @@ function HomeReviewRailCard({
   const viewerIsAuthor = Boolean(viewerUserId && review.authorId === viewerUserId);
   const showOwnerVerificationStatus =
     viewerIsAuthor && review.purchaseVerifiedStatus !== "verified";
+  const shouldRenderVideoTile = mediaType === "video" && Boolean(videoUrl);
+  const [terminalMediaIdentity, setTerminalMediaIdentity] = useState<string | null>(null);
+  const markMediaReady = useCallback(() => {
+    setTerminalMediaIdentity(mediaDescriptor.identity);
+  }, [mediaDescriptor.identity]);
+
+  useEffect(() => {
+    if (!shouldRenderVideoTile && !imageUrl) markMediaReady();
+  }, [imageUrl, markMediaReady, shouldRenderVideoTile]);
+
+  useEffect(() => {
+    if (terminalMediaIdentity === mediaDescriptor.identity) {
+      onMediaReady?.(review.id);
+    }
+  }, [mediaDescriptor.identity, onMediaReady, review.id, terminalMediaIdentity]);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${review.productName} 리뷰 보기`}
+      accessibilityLabel={`${review.productName} 리뷰 보기${recentlyViewed ? ", 방금 본 리뷰" : ""}`}
       onPress={onPress}
       style={({ pressed }) => [styles.railCard, { width, opacity: pressed ? 0.82 : 1 }]}
     >
@@ -890,7 +1457,7 @@ function HomeReviewRailCard({
           }
         ]}
       >
-        {mediaType === "video" && videoUrl ? (
+        {shouldRenderVideoTile && videoUrl ? (
           <ReviewVideoTileSurface
             key={mediaDescriptor.identity}
             uri={videoUrl}
@@ -898,6 +1465,7 @@ function HomeReviewRailCard({
             mediaIdentity={mediaDescriptor.identity}
             active={videoPreviewActive}
             mounted={videoPreviewMounted}
+            onMediaReady={markMediaReady}
           />
         ) : imageUrl ? (
           <ExpoImage
@@ -907,6 +1475,8 @@ function HomeReviewRailCard({
             cachePolicy="memory-disk"
             recyclingKey={mediaDescriptor.identity}
             enableLiveTextInteraction={false}
+            onDisplay={markMediaReady}
+            onError={markMediaReady}
           />
         ) : (
           <View style={styles.railMediaFallback}>
@@ -926,6 +1496,7 @@ function HomeReviewRailCard({
             style={styles.railVerificationBadge}
           />
         ) : null}
+        {recentlyViewed ? <RecentlyViewedReviewOverlay /> : null}
       </View>
       <View style={styles.railCardCopy}>
         <ShoplyText variant="labelMd" numberOfLines={1}>
@@ -983,6 +1554,18 @@ function SponsorPlaceholder() {
   );
 }
 
+function HomeReviewRailReserve() {
+  const { width } = useWindowDimensions();
+  const cardWidth = Math.min(176, Math.max(138, Math.round(width * 0.44)));
+
+  return (
+    <View
+      accessibilityLabel="추천 리뷰 준비 중"
+      style={[styles.railReserve, { minHeight: cardWidth * (4 / 3) + 158 }]}
+    />
+  );
+}
+
 function HomeRailSkeleton({ showHeading = false }: { showHeading?: boolean }) {
   const { width } = useWindowDimensions();
   const cardWidth = Math.min(176, Math.max(138, Math.round(width * 0.44)));
@@ -1034,6 +1617,12 @@ function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>) {
   return left.size === right.size && [...left].every((value) => right.has(value));
 }
 
+function sameStringArray(left: readonly string[] | undefined, right: readonly string[]) {
+  return Boolean(
+    left && left.length === right.length && left.every((value, index) => value === right[index])
+  );
+}
+
 function createFeedRefreshSeed() {
   return `home-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
@@ -1064,41 +1653,34 @@ function StatePanel({
   );
 }
 
-function ReviewGridSkeleton({ columns, count }: { columns: 2 | 3; count: number }) {
-  const theme = useShoplyTheme();
-  return (
-    <View style={styles.skeletonGrid}>
-      {Array.from({ length: count }, (_, index) => (
-        <View
-          key={index}
-          style={[
-            styles.skeletonTile,
-            {
-              flexBasis: columns === 2 ? "46%" : "31%",
-              margin: columns === 2 ? 4 : 1.5
-            }
-          ]}
-        >
-          <View style={styles.skeletonMedia}>
-            <Skeleton height="100%" radius={columns === 2 ? theme.semantic.radius.sm : 4} />
-          </View>
-          {columns === 2 ? (
-            <View style={styles.skeletonText}>
-              <Skeleton width="78%" height={14} />
-              <Skeleton width="52%" height={12} />
-            </View>
-          ) : null}
-        </View>
-      ))}
-    </View>
-  );
-}
-
 function CategoryChipSkeletons() {
   return (
     <View style={styles.categorySkeletons} accessibilityLabel="카테고리 불러오는 중">
       {CATEGORY_CHIP_SKELETON_WIDTHS.map((width, index) => (
         <Skeleton key={`${width}-${index}`} width={width} height={36} radius={18} />
+      ))}
+    </View>
+  );
+}
+
+function HomeReviewGridSkeleton() {
+  return (
+    <View
+      accessible
+      accessibilityLabel="리뷰 불러오는 중"
+      accessibilityRole="progressbar"
+      style={styles.reviewGridSkeleton}
+    >
+      {Array.from({ length: 6 }, (_, index) => (
+        <View key={index} style={styles.reviewGridSkeletonTile}>
+          <View style={styles.reviewGridSkeletonMedia}>
+            <Skeleton height="100%" radius={8} />
+          </View>
+          <View style={styles.reviewGridSkeletonCopy}>
+            <Skeleton width="78%" height={14} radius={6} />
+            <Skeleton width="52%" height={12} radius={6} />
+          </View>
+        </View>
       ))}
     </View>
   );
@@ -1128,8 +1710,24 @@ const styles = StyleSheet.create({
   },
   footerSpacer: {
     alignItems: "center",
-    height: 42,
+    minHeight: 42,
     justifyContent: "center"
+  },
+  paginationRetry: {
+    alignItems: "center",
+    gap: 8,
+    paddingVertical: 12
+  },
+  feedItemGate: {
+    flex: 1,
+    minWidth: 0
+  },
+  homeFilterSkeletonOverlay: {
+    bottom: 0,
+    left: 0,
+    position: "absolute",
+    right: 0,
+    zIndex: 3
   },
   empty: {
     alignItems: "center",
@@ -1137,39 +1735,24 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     paddingVertical: 40
   },
-  skeletonGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap"
-  },
-  skeletonText: {
-    gap: 7,
-    minHeight: 53,
-    paddingHorizontal: 2,
-    paddingTop: 8
-  },
-  skeletonTile: {
-    flexGrow: 1
-  },
-  skeletonMedia: {
-    aspectRatio: 3 / 4,
-    overflow: "hidden"
-  },
   fullWidthSection: {
     marginHorizontal: -6,
     paddingVertical: 18
-  },
-  railHeadingSection: {
-    marginHorizontal: -6,
-    paddingTop: 18
   },
   railHeading: {
     gap: 3,
     paddingBottom: 12,
     paddingHorizontal: 12
   },
+  railInlineHeading: {
+    paddingTop: 18
+  },
   railContentSection: {
     marginHorizontal: -6,
     paddingBottom: 8
+  },
+  railReserve: {
+    marginHorizontal: -6
   },
   railWarmSentinel: {
     height: 12,
@@ -1255,5 +1838,23 @@ const styles = StyleSheet.create({
     gap: 10,
     justifyContent: "center",
     minHeight: 220
+  },
+  reviewGridSkeleton: {
+    flexDirection: "row",
+    flexWrap: "wrap"
+  },
+  reviewGridSkeletonCopy: {
+    gap: 6,
+    minHeight: 53,
+    paddingHorizontal: 2,
+    paddingTop: 8
+  },
+  reviewGridSkeletonMedia: {
+    aspectRatio: 3 / 4,
+    width: "100%"
+  },
+  reviewGridSkeletonTile: {
+    padding: 4,
+    width: "50%"
   }
 });

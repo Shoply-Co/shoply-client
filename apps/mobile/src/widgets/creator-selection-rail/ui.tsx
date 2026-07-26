@@ -3,7 +3,7 @@ import { Image } from "expo-image";
 import { router, type Href } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
-import { ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
+import { Button, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
 import {
   useCreatorRecommendations,
   type CreatorRecommendation
@@ -142,19 +142,41 @@ export function CreatorSelectionRail({
           {query.isFetchingNextPage ? <CreatorSelectionCardSkeleton cardWidth={cardWidth} /> : null}
         </ScrollView>
       ) : query.isError ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="추천 매거진 다시 불러오기"
-          onPress={() => {
-            void query.refetch();
-          }}
-          style={styles.retryAction}
-        >
-          <ShoplyText variant="labelMd" color="primary">
-            다시 불러오기
-          </ShoplyText>
-        </Pressable>
+        <CreatorRailError onRetry={() => void query.refetch()} />
+      ) : sourceSurface === "creator_discovery" ? (
+        <CreatorDiscoveryEmpty />
       ) : null}
+    </View>
+  );
+}
+
+function CreatorDiscoveryEmpty() {
+  return (
+    <View accessibilityLiveRegion="polite" style={styles.emptyState}>
+      <ShoplyText variant="bodyMd" color="textMuted">
+        아직 쇼플리 셀렉션이 없어요.
+      </ShoplyText>
+    </View>
+  );
+}
+
+function CreatorRailError({ onRetry }: { onRetry: () => void }) {
+  return (
+    <View accessibilityLiveRegion="polite" style={[styles.statePanel, styles.errorPanel]}>
+      <View style={styles.stateCopy}>
+        <ShoplyText variant="titleMd">추천 매거진을 불러오지 못했어요.</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          연결 상태를 확인한 뒤 다시 시도해주세요.
+        </ShoplyText>
+      </View>
+      <Button
+        accessibilityLabel="추천 매거진 다시 시도"
+        label="다시 시도"
+        onPress={onRetry}
+        size="md"
+        style={styles.stateAction}
+        variant="secondary"
+      />
     </View>
   );
 }
@@ -232,10 +254,21 @@ function CreatorSelectionCard({
         onPress={openRecommendedContent}
         style={({ pressed }) => [
           styles.preview,
-          { opacity: pressed ? 0.86 : 1, transform: [{ scale: pressed ? 0.985 : 1 }] }
+          {
+            borderRadius: theme.semantic.radius.sheet,
+            opacity: pressed ? 0.86 : 1,
+            transform: [{ scale: pressed ? 0.985 : 1 }]
+          }
         ]}
       >
-        {item.previewMedia.length ? (
+        {item.latestMagazine?.coverImageUrl ? (
+          <Image
+            accessibilityLabel={`${item.latestMagazine.issueLabel} 표지`}
+            contentFit="cover"
+            source={{ uri: item.latestMagazine.coverImageUrl }}
+            style={StyleSheet.absoluteFill}
+          />
+        ) : item.previewMedia.length ? (
           item.previewMedia
             .slice(0, 3)
             .map((media, index) => (
@@ -249,13 +282,6 @@ function CreatorSelectionCard({
                 style={[styles.previewImage, index < 2 ? styles.previewImageGap : undefined]}
               />
             ))
-        ) : item.latestMagazine?.coverImageUrl ? (
-          <Image
-            accessibilityLabel={`${item.latestMagazine.issueLabel} 표지`}
-            contentFit="cover"
-            source={{ uri: item.latestMagazine.coverImageUrl }}
-            style={StyleSheet.absoluteFill}
-          />
         ) : (
           <View
             style={[styles.previewFallback, { backgroundColor: theme.semantic.color.surfaceMuted }]}
@@ -280,7 +306,7 @@ function CreatorSelectionCard({
         <ShoplyText variant="labelLg" numberOfLines={1}>
           {item.latestMagazine?.issueLabel ?? `${creatorNickname}의 공개 리뷰`}
         </ShoplyText>
-        <ShoplyText variant="caption" color="primary" numberOfLines={2}>
+        <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
           {item.recommendation.reasonLabel}
         </ShoplyText>
       </Pressable>
@@ -328,12 +354,18 @@ function CreatorRailSkeleton({ cardWidth }: { cardWidth: number }) {
 }
 
 function CreatorSelectionCardSkeleton({ cardWidth }: { cardWidth: number }) {
+  const theme = useShoplyTheme();
+
   return (
     <View
       accessibilityLabel="추천 매거진 카드 불러오는 중"
       style={[styles.card, { width: cardWidth }]}
     >
-      <Skeleton width={cardWidth} height={cardWidth * (3 / 4)} radius={12} />
+      <Skeleton
+        width={cardWidth}
+        height={cardWidth * (3 / 4)}
+        radius={theme.semantic.radius.sheet}
+      />
       <View style={styles.skeletonMagazineCopy}>
         <Skeleton width={cardWidth * 0.62} height={16} radius={6} />
         <Skeleton width={cardWidth * 0.82} height={12} radius={6} />
@@ -377,6 +409,13 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingHorizontal: 16
   },
+  errorPanel: { minHeight: 220 },
+  emptyState: {
+    justifyContent: "center",
+    minHeight: 120,
+    paddingHorizontal: 20,
+    paddingVertical: 24
+  },
   list: {
     flexDirection: "row",
     gap: CARD_GAP,
@@ -384,7 +423,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16
   },
   magazineCopy: { gap: 3, justifyContent: "center" },
-  preview: { aspectRatio: 4 / 3, borderRadius: 12, flexDirection: "row", overflow: "hidden" },
+  preview: { aspectRatio: 4 / 3, flexDirection: "row", overflow: "hidden" },
   previewFallback: {
     alignItems: "center",
     flex: 1,
@@ -393,11 +432,22 @@ const styles = StyleSheet.create({
   },
   previewImage: { flex: 1, height: "100%" },
   previewImageGap: { marginRight: 3 },
-  retryAction: {
+  stateAction: {
     alignSelf: "flex-start",
-    justifyContent: "center",
     minHeight: 44,
-    paddingHorizontal: 16
+    minWidth: 132
+  },
+  stateCopy: {
+    gap: 7,
+    maxWidth: 320
+  },
+  statePanel: {
+    alignItems: "flex-start",
+    gap: 24,
+    justifyContent: "center",
+    minHeight: 292,
+    paddingHorizontal: 20,
+    paddingVertical: 36
   },
   section: {
     gap: 12,

@@ -94,4 +94,16 @@ describe("visibleHomeReviewRailIds", () => {
       })
     ).toEqual(new Set(["exactly-25-percent"]));
   });
+
+  it("starts the playable band below an inline rail heading", () => {
+    expect(
+      visibleHomeReviewRailIds({
+        entries: [{ id: "headed-rail", index: 0, mediaHeight: 100, mediaOffset: 50 }],
+        getLayout: () => ({ y: 50, height: 150 }),
+        absoluteScrollOffset: 0,
+        firstItemOffset: 0,
+        viewportHeight: 100
+      })
+    ).toEqual(new Set());
+  });
 });

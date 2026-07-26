@@ -21,6 +21,6 @@ describe("home request paths", () => {
 
     expect(url.searchParams.get("includeFeed")).toBe("false");
     expect(url.searchParams.get("sectionKey")).toBe("hot-reviews");
-    expect(url.searchParams.getAll("excludeItemIds")).toEqual(["review-1", "review-2"]);
+    expect(url.searchParams.getAll("excludeItemIds")).toEqual(["review-1,review-2"]);
   });
 });

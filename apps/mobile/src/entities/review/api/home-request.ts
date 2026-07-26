@@ -28,6 +28,6 @@ export function buildHomeSectionPath(
   });
   if (categoryId) params.set("categoryId", categoryId);
   if (refreshSeed) params.set("refreshSeed", refreshSeed);
-  for (const reviewId of excludedReviewIds) params.append("excludeItemIds", reviewId);
+  if (excludedReviewIds.length) params.set("excludeItemIds", excludedReviewIds.join(","));
   return `/home?${params.toString()}`;
 }

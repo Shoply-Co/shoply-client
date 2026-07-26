@@ -7,12 +7,6 @@ export type HomeSectionFeedItem =
       section: HomeSection;
     }
   | {
-      type: "home-section-heading";
-      id: string;
-      sectionId: string;
-      section: HomeSection;
-    }
-  | {
       type: "home-section-warm-sentinel";
       id: string;
       sectionId: string;
@@ -31,12 +25,6 @@ export function homeSectionFeedItems(placement: {
   if (!isReviewRailSection(placement.section)) return [content];
 
   return [
-    {
-      type: "home-section-heading",
-      id: `${placement.id}:heading`,
-      sectionId: placement.id,
-      section: placement.section
-    },
     content,
     {
       type: "home-section-warm-sentinel",
