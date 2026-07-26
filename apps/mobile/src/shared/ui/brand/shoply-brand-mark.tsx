@@ -40,9 +40,16 @@ export function ShoplyMonolithSMark({
         accessibilityRole="image"
         width={size}
         height={size}
-        viewBox="-53 0 368 368"
+        viewBox="0 0 24 24"
       >
-        <Path fill={fill} d="M0 0H262V100H106V142H262V368H0V268H156V226H0Z" />
+        <Path
+          d="M18.5 5H8.75a3.5 3.5 0 0 0 0 7h6.5a3.5 3.5 0 0 1 0 7H5.5"
+          fill="none"
+          stroke={fill}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          strokeWidth={1.9}
+        />
       </Svg>
     </View>
   );
