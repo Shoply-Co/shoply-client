@@ -190,42 +190,33 @@ function AccountEditForm() {
       </View>
 
       <View style={styles.avatarSection}>
-        <View style={[styles.avatarStage, { backgroundColor: theme.semantic.color.primarySoft }]}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={profileImageUrl ? "프로필 이미지 변경" : "프로필 이미지 선택"}
-            disabled={saving}
-            onPress={pickProfileImage}
-            style={({ pressed }) => [
-              styles.avatarButton,
-              {
-                backgroundColor: theme.semantic.color.surface,
-                borderColor: theme.semantic.color.border,
-                opacity: pressed ? 0.86 : 1,
-                transform: [{ scale: pressed ? 0.985 : 1 }]
-              }
-            ]}
-          >
-            {profileImageUrl ? (
-              <ExpoImage
-                source={{ uri: profileImageUrl }}
-                style={StyleSheet.absoluteFill}
-                contentFit="cover"
-              />
-            ) : (
-              <ProfileAvatarFallback size={40} />
-            )}
-          </Pressable>
-        </View>
-        <View style={styles.avatarActions}>
-          <Button
-            label={profileImageUrl ? "프로필 이미지 변경" : "프로필 이미지 등록"}
-            size="sm"
-            variant="secondary"
-            disabled={saving}
-            onPress={pickProfileImage}
-          />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={profileImageUrl ? "프로필 이미지 변경" : "프로필 이미지 선택"}
+          disabled={saving}
+          onPress={pickProfileImage}
+          style={({ pressed }) => [
+            styles.avatarButton,
+            {
+              backgroundColor: theme.semantic.color.surface,
+              borderColor: theme.semantic.color.border,
+              opacity: pressed ? 0.86 : 1,
+              transform: [{ scale: pressed ? 0.985 : 1 }]
+            }
+          ]}
+        >
           {profileImageUrl ? (
+            <ExpoImage
+              source={{ uri: profileImageUrl }}
+              style={StyleSheet.absoluteFill}
+              contentFit="cover"
+            />
+          ) : (
+            <ProfileAvatarFallback size={40} />
+          )}
+        </Pressable>
+        {profileImageUrl ? (
+          <View style={styles.avatarActions}>
             <Button
               label="프로필 이미지 삭제"
               size="sm"
@@ -233,8 +224,8 @@ function AccountEditForm() {
               disabled={saving}
               onPress={removeProfileImage}
             />
-          ) : null}
-        </View>
+          </View>
+        ) : null}
       </View>
 
       <View style={styles.fieldGroup}>
@@ -377,13 +368,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     overflow: "hidden",
     width: 112
-  },
-  avatarStage: {
-    alignItems: "center",
-    borderRadius: 22,
-    height: 144,
-    justifyContent: "center",
-    width: 144
   },
   avatarActions: {
     alignItems: "center",

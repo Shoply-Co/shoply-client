@@ -1,4 +1,4 @@
-import { FlashList, type FlashListRef } from "@shopify/flash-list";
+import { FlashList, type FlashListRef, type ViewToken } from "@shopify/flash-list";
 import { router, useIsFocused, useLocalSearchParams } from "expo-router";
 import { ArrowLeft, SlidersHorizontal, X } from "lucide-react-native";
 import type { ReactNode } from "react";
@@ -13,21 +13,28 @@ import {
   getReviewTileItemType,
   ReviewTile,
   useMyActivityReviews,
+  useReviewListFilterSkeleton,
+  useReviewTileCohortReadiness,
   useReviewTileVideoPreview,
   useReviewTileViewabilityRefresh
 } from "@/entities/review";
 import type { ReviewSummary } from "@/entities/review";
+import {
+  useRecentlyViewedReviewIds,
+  useRecentlyViewedReviews
+} from "@/features/review-recently-viewed";
 import { goBackOrReplace } from "@/shared/lib/navigation";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
+import { buildActivityMonthGridItems, type ActivityGridItem } from "./lib/activity-month-groups";
 import {
   resolveActivityScrollDirection,
   type ActivityScrollDirection
 } from "./lib/scroll-direction";
 
 const activityTabs = [
-  { id: "viewed", label: "방문한" },
-  { id: "saved", label: "보관" },
-  { id: "liked", label: "좋아요한" }
+  { id: "viewed", label: "방금 본" },
+  { id: "saved", label: "보관함" },
+  { id: "liked", label: "좋아요" }
 ] as const;
 
 const contentScopes = [
@@ -46,6 +53,10 @@ const sortOptions = [
 type ActivityTab = (typeof activityTabs)[number]["id"];
 type ContentScope = (typeof contentScopes)[number]["id"];
 type SortOption = (typeof sortOptions)[number]["id"];
+const ACTIVITY_INITIAL_MEDIA_COHORT_COUNT = 12;
+const ACTIVITY_FILTER_MEDIA_COHORT_COUNT = 9;
+const ACTIVITY_FILTER_MEDIA_TIMEOUT_MS = 900;
+const ACTIVITY_FILTER_SKELETON_MINIMUM_MS = 320;
 
 export function MyActivityPage() {
   const theme = useShoplyTheme();
@@ -53,7 +64,7 @@ export function MyActivityPage() {
   const scrollY = useSharedValue(0);
   const params = useLocalSearchParams<{ type?: string }>();
   const { user } = useSession();
-  const listRef = useRef<FlashListRef<ReviewSummary>>(null);
+  const listRef = useRef<FlashListRef<ActivityGridItem>>(null);
   const scrollOffsetRef = useRef(0);
   const reportedScrollDirectionRef = useRef<ActivityScrollDirection | null>(null);
   const [activityType, setActivityType] = useState<ActivityTab>(normalizeActivityType(params.type));
@@ -72,11 +83,18 @@ export function MyActivityPage() {
     setActivityType(normalizeActivityType(params.type));
   }, [params.type]);
 
-  const reviewsQuery = useMyActivityReviews(activityType, Boolean(user));
+  const recentlyViewedReviews = useRecentlyViewedReviews(user?.id);
+  const recentlyViewedReviewIds = useRecentlyViewedReviewIds(user?.id);
+  const reviewsQuery = useMyActivityReviews(
+    activityType,
+    Boolean(user && activityType !== "viewed")
+  );
 
-  const reviews = reviewsQuery.data ?? [];
-  const showActivitySkeleton =
-    Boolean(user) && (reviewsQuery.isPending || reviewsQuery.isPlaceholderData);
+  const reviews = activityType === "viewed" ? recentlyViewedReviews : (reviewsQuery.data ?? []);
+  const showActivityQuerySkeleton =
+    Boolean(user) &&
+    activityType !== "viewed" &&
+    (reviewsQuery.isPending || reviewsQuery.isPlaceholderData);
   const displayedReviews = useMemo(
     () =>
       sortReviews(
@@ -89,16 +107,55 @@ export function MyActivityPage() {
       ),
     [contentScope, reviews, sortBy]
   );
-  const videoPreview = useReviewTileVideoPreview({
-    enabled: screenIsFocused && !filtersOpen,
+  const activityItems = useMemo(
+    () => buildActivityMonthGridItems(displayedReviews),
+    [displayedReviews]
+  );
+  const transitionMedia = useReviewTileCohortReadiness({
+    enabled:
+      screenIsFocused && !filtersOpen && !showActivityQuerySkeleton && displayedReviews.length > 0,
+    initialItemCount: ACTIVITY_FILTER_MEDIA_COHORT_COUNT,
     reviews: displayedReviews,
-    prewarmItemCount: 3
+    timeoutMs: ACTIVITY_FILTER_MEDIA_TIMEOUT_MS
+  });
+  const activityFilterTransitionKey = `${activityType}|${contentScope}|${sortBy}`;
+  const filterTransitioning = useReviewListFilterSkeleton(activityFilterTransitionKey, {
+    minimumDurationMs: ACTIVITY_FILTER_SKELETON_MINIMUM_MS,
+    ready: !showActivityQuerySkeleton && transitionMedia.revealed
+  });
+  const showActivityFilterSkeleton =
+    Boolean(user) && !showActivityQuerySkeleton && filterTransitioning;
+  const reviewIndexById = useMemo(
+    () => new Map(displayedReviews.map((review, index) => [review.id, index])),
+    [displayedReviews]
+  );
+  const videoPreview = useReviewTileVideoPreview({
+    enabled: screenIsFocused && !filtersOpen && !showActivityQuerySkeleton && !filterTransitioning,
+    mountEnabled: screenIsFocused,
+    initialMountItemCount: ACTIVITY_INITIAL_MEDIA_COHORT_COUNT,
+    reviews: displayedReviews,
+    prewarmItemCount: filtersOpen ? 0 : 3
   });
   const previewDataIdentity = useMemo(
     () => getReviewTileDatasetIdentity(displayedReviews),
     [displayedReviews]
   );
   useReviewTileViewabilityRefresh(listRef, previewDataIdentity, videoPreview.resetViewableItems);
+  const onViewableItemsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: ViewToken<ActivityGridItem>[] }) => {
+      const reviewTokens: ViewToken<ReviewSummary>[] = [];
+      for (const token of viewableItems) {
+        if (token.item.kind !== "review") continue;
+        reviewTokens.push({
+          ...token,
+          index: reviewIndexById.get(token.item.review.id) ?? null,
+          item: token.item.review
+        });
+      }
+      videoPreview.onViewableItemsChanged({ viewableItems: reviewTokens });
+    },
+    [reviewIndexById, videoPreview.onViewableItemsChanged]
+  );
   useEffect(() => {
     reportedScrollDirectionRef.current = null;
   }, [previewDataIdentity]);
@@ -148,7 +205,9 @@ export function MyActivityPage() {
 
   useLayoutEffect(() => {
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
-  }, [activityType]);
+    scrollOffsetRef.current = 0;
+    scrollY.value = 0;
+  }, [activityFilterTransitionKey, scrollY]);
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
@@ -176,60 +235,110 @@ export function MyActivityPage() {
           />
         </View>
       </AdaptiveStickyHeader>
-      <FlashList
-        ref={listRef}
-        data={user && !showActivitySkeleton ? displayedReviews : []}
-        numColumns={3}
-        extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
-          ":"
-        )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
-        keyExtractor={(item) => item.id}
-        getItemType={getReviewTileItemType}
-        maintainVisibleContentPosition={{ disabled: true }}
-        viewabilityConfig={videoPreview.viewabilityConfig}
-        onViewableItemsChanged={videoPreview.onViewableItemsChanged}
-        onScroll={onScroll}
-        scrollEventThrottle={32}
-        renderItem={({ item }) => (
-          <ReviewTile
-            review={item}
-            columns={3}
-            viewerUserId={user?.id}
-            videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
-            videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
-            onPress={() =>
-              router.push({ pathname: "/review/[reviewId]", params: { reviewId: item.id } })
-            }
-          />
-        )}
-        contentContainerStyle={styles.listContent}
-        ListEmptyComponent={
-          !user ? (
-            <StatePanel
-              title="로그인이 필요해요"
-              body="로그인 후 활동 목록을 확인할 수 있어요."
-              actionLabel="로그인"
-              onAction={() => router.push("/login")}
-            />
-          ) : showActivitySkeleton ? (
+      <View style={styles.listStage}>
+        <FlashList
+          ref={listRef}
+          data={user && !showActivityQuerySkeleton ? activityItems : []}
+          numColumns={3}
+          extraData={`${user?.id ?? "guest"}|${activityType}|${[...recentlyViewedReviewIds].join(
+            ":"
+          )}|${[...videoPreview.activePreviewReviewIds].join(":")}|${[
+            ...videoPreview.mountedPreviewReviewIds
+          ].join(":")}|${filterTransitioning ? "filter-hidden" : "filter-visible"}|${
+            transitionMedia.revealed ? "media-ready" : "media-preparing"
+          }`}
+          keyExtractor={(item) => item.id}
+          getItemType={(item) =>
+            item.kind === "month" ? "activity-month" : getReviewTileItemType(item.review)
+          }
+          overrideItemLayout={(layout, item) => {
+            layout.span = item.kind === "month" ? 3 : 1;
+          }}
+          maintainVisibleContentPosition={{ disabled: true }}
+          viewabilityConfig={videoPreview.viewabilityConfig}
+          onViewableItemsChanged={onViewableItemsChanged}
+          onScroll={onScroll}
+          scrollEventThrottle={32}
+          renderItem={({ item }) => (
+            <View
+              accessibilityElementsHidden={filterTransitioning}
+              importantForAccessibility={filterTransitioning ? "no-hide-descendants" : "auto"}
+              pointerEvents={filterTransitioning ? "none" : "auto"}
+              style={styles.filterTransitionItem}
+            >
+              {item.kind === "month" ? (
+                <View style={styles.monthHeading}>
+                  <ShoplyText accessibilityRole="header" variant="titleMd">
+                    {item.label}
+                  </ShoplyText>
+                </View>
+              ) : (
+                <ReviewTile
+                  review={item.review}
+                  columns={3}
+                  viewerUserId={user?.id}
+                  recentlyViewed={recentlyViewedReviewIds.has(item.review.id)}
+                  videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.review.id)}
+                  videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.review.id)}
+                  onMediaReady={transitionMedia.markReviewMediaTerminal}
+                  onPress={() =>
+                    router.push({
+                      pathname: "/review/[reviewId]",
+                      params: { reviewId: item.review.id }
+                    })
+                  }
+                />
+              )}
+            </View>
+          )}
+          contentContainerStyle={styles.listContent}
+          ListEmptyComponent={
+            !user ? (
+              <StatePanel
+                title="로그인이 필요해요"
+                body="로그인 후 활동 목록을 확인할 수 있어요."
+                actionLabel="로그인"
+                onAction={() => router.push("/login")}
+              />
+            ) : showActivityQuerySkeleton ? (
+              <ActivityGridSkeleton />
+            ) : filterTransitioning ? null : activityType !== "viewed" && reviewsQuery.isError ? (
+              <StatePanel
+                title="활동 목록을 불러오지 못했어요"
+                body="잠시 후 다시 시도해주세요."
+                actionLabel="다시 시도"
+                onAction={() => {
+                  void reviewsQuery.refetch();
+                }}
+              />
+            ) : (
+              <StatePanel
+                title="표시할 게시글이 없어요"
+                body={
+                  activityType === "viewed"
+                    ? "이번 앱 사용 중 상세에서 확인한 리뷰가 여기에 모여요."
+                    : "선택한 조건에 맞는 활동 게시글이 없습니다."
+                }
+              />
+            )
+          }
+        />
+        {showActivityFilterSkeleton ? (
+          <View
+            accessible
+            accessibilityLabel="활동 목록 불러오는 중"
+            accessibilityLiveRegion="polite"
+            accessibilityRole="progressbar"
+            pointerEvents="box-only"
+            style={[
+              styles.filterTransitionOverlay,
+              { backgroundColor: theme.semantic.color.background }
+            ]}
+          >
             <ActivityGridSkeleton />
-          ) : reviewsQuery.isError ? (
-            <StatePanel
-              title="활동 목록을 불러오지 못했어요"
-              body="잠시 후 다시 시도해주세요."
-              actionLabel="다시 시도"
-              onAction={() => {
-                void reviewsQuery.refetch();
-              }}
-            />
-          ) : (
-            <StatePanel
-              title="표시할 게시글이 없어요"
-              body="선택한 조건에 맞는 활동 게시글이 없습니다."
-            />
-          )
-        }
-      />
+          </View>
+        ) : null}
+      </View>
 
       <Modal visible={filtersOpen} transparent animationType="fade" onRequestClose={closeFilters}>
         <Pressable style={styles.modalBackdrop} onPress={closeFilters} />
@@ -381,10 +490,6 @@ function sortReviews(reviews: ReviewSummary[], sortBy: SortOption) {
 }
 
 const styles = StyleSheet.create({
-  listContent: {
-    paddingHorizontal: 6,
-    paddingBottom: 120
-  },
   emptyPanel: {
     alignItems: "center",
     gap: 8,
@@ -394,6 +499,18 @@ const styles = StyleSheet.create({
   },
   filterGroup: {
     gap: 9
+  },
+  filterTransitionItem: {
+    flex: 1,
+    minWidth: 0
+  },
+  filterTransitionOverlay: {
+    bottom: 0,
+    left: 0,
+    position: "absolute",
+    right: 0,
+    top: 0,
+    zIndex: 4
   },
   iconButton: {
     alignItems: "center",
@@ -408,6 +525,20 @@ const styles = StyleSheet.create({
     position: "absolute",
     right: 0,
     top: 0
+  },
+  listContent: {
+    paddingBottom: 120,
+    paddingHorizontal: 6
+  },
+  listStage: {
+    flex: 1
+  },
+  monthHeading: {
+    justifyContent: "flex-end",
+    minHeight: 56,
+    paddingBottom: 10,
+    paddingHorizontal: 4,
+    paddingTop: 18
   },
   sheet: {
     borderTopLeftRadius: 20,

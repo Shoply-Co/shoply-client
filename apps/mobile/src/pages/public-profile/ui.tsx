@@ -4,7 +4,7 @@ import { Image as ExpoImage } from "expo-image";
 import { useIsFocused, useLocalSearchParams, router, type Href } from "expo-router";
 import { ArrowLeft, BookOpen, LayoutGrid, SlidersHorizontal, X } from "lucide-react-native";
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Modal,
@@ -33,12 +33,15 @@ import {
   setReviewDetailFeedContext,
   useMyProfileReviews,
   usePublicProfileReviews,
+  useReviewListFilterSkeleton,
+  useReviewTileCohortReadiness,
   useReviewTileVideoPreview,
   useReviewTileViewabilityRefresh
 } from "@/entities/review";
 import { pickUser, usePublicProfile, userKeys } from "@/entities/user";
 import type { ReviewSummary } from "@/entities/review";
 import { captureActionEventsQuietly } from "@/features/event-capture";
+import { useRecentlyViewedReviewIds } from "@/features/review-recently-viewed";
 import { displayNickname } from "@/shared/lib/identity";
 import { goBackOrReplace } from "@/shared/lib/navigation";
 import { ShoplyWordmark } from "@/shared/ui/brand";
@@ -58,6 +61,10 @@ const sortOptions = [
 ] as const;
 
 const defaultSelectionVisibility = { weekly: true, monthly: true, editions: true };
+const PROFILE_INITIAL_MEDIA_COHORT_COUNT = 12;
+const PROFILE_FILTER_MEDIA_COHORT_COUNT = 9;
+const PROFILE_FILTER_MEDIA_TIMEOUT_MS = 900;
+const PROFILE_FILTER_SKELETON_MINIMUM_MS = 320;
 
 type ContentScope = (typeof contentScopes)[number]["id"];
 type SortOption = (typeof sortOptions)[number]["id"];
@@ -76,10 +83,12 @@ export function PublicProfilePage() {
   );
   const queryClient = useQueryClient();
   const { user } = useSession();
+  const recentlyViewedReviewIds = useRecentlyViewedReviewIds(user?.id);
   const { userId } = useLocalSearchParams<{ userId?: string }>();
   const targetUserId = userId ?? user?.id;
   const reviewListRef = useRef<FlashListRef<ReviewSummary>>(null);
   const reviewScrollOffsetRef = useRef(0);
+  const [reviewListHeaderHeight, setReviewListHeaderHeight] = useState(0);
   const enabled = Boolean(targetUserId);
   const isMine = Boolean(user?.id && targetUserId === user.id);
   const [activeTab, setActiveTab] = useState<ProfileTab>("posts");
@@ -142,7 +151,8 @@ export function PublicProfilePage() {
   );
   const magazineQuery = isMine ? myMagazineQuery : publicMagazineQuery;
   const showProfileSkeleton = enabled && profileQuery.isPending && !profile;
-  const showReviewSkeleton = enabled && reviewsQuery.isPending;
+  const showReviewQuerySkeleton =
+    enabled && (reviewsQuery.isPending || reviewsQuery.isPlaceholderData);
   const showMagazineSkeleton = enabled && magazineQuery.isPending;
   const flatCategoryOptions = useMemo(
     () => categoryOptions.flatMap((category) => [category, ...(category.children ?? [])]),
@@ -165,10 +175,36 @@ export function PublicProfilePage() {
 
     return isMine ? filteredReviews : sortReviews(filteredReviews, sortBy);
   }, [contentScope, isMine, reviewsQuery.data, selectedCategoryIds, sortBy]);
-  const videoPreview = useReviewTileVideoPreview({
-    enabled: screenIsFocused && visibleActiveTab === "posts" && !filtersOpen,
+  const reviewTransitionMedia = useReviewTileCohortReadiness({
+    enabled:
+      screenIsFocused &&
+      visibleActiveTab === "posts" &&
+      !filtersOpen &&
+      !showReviewQuerySkeleton &&
+      displayedReviews.length > 0,
+    initialItemCount: PROFILE_FILTER_MEDIA_COHORT_COUNT,
     reviews: displayedReviews,
-    prewarmItemCount: 3
+    timeoutMs: PROFILE_FILTER_MEDIA_TIMEOUT_MS
+  });
+  const reviewFilterTransitionKey = `${targetUserId ?? "guest"}|${contentScope}|${
+    selectedCategoryId ?? "all"
+  }|${sortBy}`;
+  const reviewFilterTransitioning = useReviewListFilterSkeleton(reviewFilterTransitionKey, {
+    minimumDurationMs: PROFILE_FILTER_SKELETON_MINIMUM_MS,
+    ready: !showReviewQuerySkeleton && reviewTransitionMedia.revealed
+  });
+  const showReviewFilterSkeleton = enabled && !showReviewQuerySkeleton && reviewFilterTransitioning;
+  const videoPreview = useReviewTileVideoPreview({
+    enabled:
+      screenIsFocused &&
+      visibleActiveTab === "posts" &&
+      !filtersOpen &&
+      !showReviewQuerySkeleton &&
+      !reviewFilterTransitioning,
+    mountEnabled: screenIsFocused && visibleActiveTab === "posts",
+    initialMountItemCount: PROFILE_INITIAL_MEDIA_COHORT_COUNT,
+    reviews: displayedReviews,
+    prewarmItemCount: filtersOpen ? 0 : 3
   });
   const previewDataIdentity = useMemo(
     () => getReviewTileDatasetIdentity(displayedReviews),
@@ -193,6 +229,11 @@ export function PublicProfilePage() {
     },
     [onScroll, videoPreview.updatePrewarmDirection]
   );
+  useLayoutEffect(() => {
+    reviewListRef.current?.scrollToOffset({ offset: 0, animated: false });
+    reviewScrollOffsetRef.current = 0;
+    scrollY.value = 0;
+  }, [reviewFilterTransitionKey, scrollY]);
   const displayedMagazines = useMemo(
     () =>
       (magazineQuery.data ?? []).filter((issue) =>
@@ -201,6 +242,10 @@ export function PublicProfilePage() {
           : issue.issueType === "automatic" && issue.cadence === visibleMagazineCadence
       ),
     [magazineQuery.data, visibleMagazineCadence]
+  );
+  const reviewFilterOverlayTop = Math.max(
+    0,
+    reviewListHeaderHeight - reviewScrollOffsetRef.current
   );
 
   const pick = async () => {
@@ -452,70 +497,113 @@ export function PublicProfilePage() {
         </View>
       </AdaptiveStickyHeader>
       {visibleActiveTab === "posts" ? (
-        <FlashList
-          ref={reviewListRef}
-          key="profile-posts-grid"
-          data={enabled && !showReviewSkeleton ? displayedReviews : []}
-          numColumns={3}
-          extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
-            ":"
-          )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
-          keyExtractor={(item) => item.id}
-          drawDistance={900}
-          getItemType={getReviewTileItemType}
-          maxItemsInRecyclePool={15}
-          viewabilityConfig={videoPreview.viewabilityConfig}
-          onViewableItemsChanged={videoPreview.onViewableItemsChanged}
-          onScroll={onReviewScroll}
-          scrollEventThrottle={32}
-          ListHeaderComponent={listHeader}
-          renderItem={({ item, index }) => (
-            <ProfileReviewTile
-              review={item}
-              showOwnerStatus={isMine}
-              viewerUserId={user?.id}
-              videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
-              videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
-              onPress={() => openReviewDetail(item.id, index)}
-            />
-          )}
-          contentContainerStyle={styles.listContent}
-          ListEmptyComponent={
-            !enabled ? (
-              <StatePanel
-                title="로그인이 필요해요"
-                body="로그인 후 프로필을 확인할 수 있어요."
-                actionLabel="로그인"
-                onAction={() => router.push("/login")}
-              />
-            ) : showReviewSkeleton ? (
-              <ProfileGridSkeleton />
-            ) : profileQuery.isError && !profile ? (
-              <StatePanel
-                title="프로필을 불러오지 못했어요"
-                body="작성자 정보를 가져오지 못했습니다."
-                actionLabel="다시 시도"
-                onAction={() => void profileQuery.refetch()}
-              />
-            ) : reviewsQuery.isFetching ? null : reviewsQuery.isError ? (
-              <StatePanel
-                title={isMine ? "내 게시글을 불러오지 못했어요" : "공개 리뷰를 불러오지 못했어요"}
-                body="잠시 후 다시 시도해주세요."
-                actionLabel="다시 시도"
-                onAction={() => void reviewsQuery.refetch()}
-              />
-            ) : (
-              <StatePanel
-                title="게시글이 아직 없어요"
-                body={
-                  isMine
-                    ? "등록한 게시글이 없거나 선택한 카테고리에 게시글이 없습니다."
-                    : "선택한 조건에 맞는 공개 게시글이 없습니다."
+        <View style={styles.listStage}>
+          <FlashList
+            ref={reviewListRef}
+            key="profile-posts-grid"
+            data={enabled && !showReviewQuerySkeleton ? displayedReviews : []}
+            numColumns={3}
+            extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
+              ":"
+            )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}|${[
+              ...recentlyViewedReviewIds
+            ].join(":")}|${reviewFilterTransitioning ? "filter-hidden" : "filter-visible"}|${
+              reviewTransitionMedia.revealed ? "media-ready" : "media-preparing"
+            }`}
+            keyExtractor={(item) => item.id}
+            drawDistance={900}
+            getItemType={getReviewTileItemType}
+            maxItemsInRecyclePool={15}
+            viewabilityConfig={videoPreview.viewabilityConfig}
+            onViewableItemsChanged={videoPreview.onViewableItemsChanged}
+            onScroll={onReviewScroll}
+            scrollEventThrottle={32}
+            ListHeaderComponent={
+              <View
+                onLayout={(event) => {
+                  setReviewListHeaderHeight(event.nativeEvent.layout.height);
+                }}
+              >
+                {listHeader}
+              </View>
+            }
+            renderItem={({ item, index }) => (
+              <View
+                accessibilityElementsHidden={reviewFilterTransitioning}
+                importantForAccessibility={
+                  reviewFilterTransitioning ? "no-hide-descendants" : "auto"
                 }
-              />
-            )
-          }
-        />
+                pointerEvents={reviewFilterTransitioning ? "none" : "auto"}
+                style={styles.filterTransitionItem}
+              >
+                <ProfileReviewTile
+                  review={item}
+                  showOwnerStatus={isMine}
+                  viewerUserId={user?.id}
+                  recentlyViewed={recentlyViewedReviewIds.has(item.id)}
+                  videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
+                  videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
+                  onMediaReady={reviewTransitionMedia.markReviewMediaTerminal}
+                  onPress={() => openReviewDetail(item.id, index)}
+                />
+              </View>
+            )}
+            contentContainerStyle={styles.listContent}
+            ListEmptyComponent={
+              !enabled ? (
+                <StatePanel
+                  title="로그인이 필요해요"
+                  body="로그인 후 프로필을 확인할 수 있어요."
+                  actionLabel="로그인"
+                  onAction={() => router.push("/login")}
+                />
+              ) : showReviewQuerySkeleton ? (
+                <ProfileGridSkeleton />
+              ) : reviewFilterTransitioning ? null : profileQuery.isError && !profile ? (
+                <StatePanel
+                  title="프로필을 불러오지 못했어요"
+                  body="작성자 정보를 가져오지 못했습니다."
+                  actionLabel="다시 시도"
+                  onAction={() => void profileQuery.refetch()}
+                />
+              ) : reviewsQuery.isFetching ? null : reviewsQuery.isError ? (
+                <StatePanel
+                  title={isMine ? "내 게시글을 불러오지 못했어요" : "공개 리뷰를 불러오지 못했어요"}
+                  body="잠시 후 다시 시도해주세요."
+                  actionLabel="다시 시도"
+                  onAction={() => void reviewsQuery.refetch()}
+                />
+              ) : (
+                <StatePanel
+                  title="게시글이 아직 없어요"
+                  body={
+                    isMine
+                      ? "등록한 게시글이 없거나 선택한 카테고리에 게시글이 없습니다."
+                      : "선택한 조건에 맞는 공개 게시글이 없습니다."
+                  }
+                />
+              )
+            }
+          />
+          {showReviewFilterSkeleton ? (
+            <View
+              accessible
+              accessibilityLabel="프로필 리뷰 불러오는 중"
+              accessibilityLiveRegion="polite"
+              accessibilityRole="progressbar"
+              pointerEvents="box-only"
+              style={[
+                styles.filterTransitionOverlay,
+                {
+                  backgroundColor: theme.semantic.color.background,
+                  top: reviewFilterOverlayTop
+                }
+              ]}
+            >
+              <ProfileGridSkeleton />
+            </View>
+          ) : null}
+        </View>
       ) : (
         <FlashList
           key="profile-magazines-grid"
@@ -669,15 +757,19 @@ function ProfileReviewTile({
   review,
   showOwnerStatus,
   viewerUserId,
+  recentlyViewed,
   videoPreviewActive,
   videoPreviewMounted,
+  onMediaReady,
   onPress
 }: {
   review: ReviewSummary;
   showOwnerStatus: boolean;
   viewerUserId?: string | null;
+  recentlyViewed: boolean;
   videoPreviewActive: boolean;
   videoPreviewMounted: boolean;
+  onMediaReady?: (reviewId: string) => void;
   onPress: () => void;
 }) {
   const theme = useShoplyTheme();
@@ -689,8 +781,10 @@ function ProfileReviewTile({
         review={review}
         columns={3}
         viewerUserId={viewerUserId}
+        recentlyViewed={recentlyViewed}
         videoPreviewActive={videoPreviewActive}
         videoPreviewMounted={videoPreviewMounted}
+        onMediaReady={onMediaReady}
         onPress={onPress}
       />
       {statusLabel ? (
@@ -875,6 +969,17 @@ const styles = StyleSheet.create({
   filterGroup: {
     gap: 9
   },
+  filterTransitionItem: {
+    flex: 1,
+    minWidth: 0
+  },
+  filterTransitionOverlay: {
+    bottom: 0,
+    left: 0,
+    position: "absolute",
+    right: 0,
+    zIndex: 4
+  },
   headerWrap: {
     gap: 14,
     paddingBottom: 18,
@@ -890,6 +995,9 @@ const styles = StyleSheet.create({
   listContent: {
     paddingBottom: 120,
     paddingHorizontal: 2
+  },
+  listStage: {
+    flex: 1
   },
   magazineCadenceTabs: {
     flexDirection: "row",
