@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://shoply-review-commerce.korpg95274.chatgpt.site/sitemap.xml

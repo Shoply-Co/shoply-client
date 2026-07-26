@@ -10,6 +10,7 @@
     "android": "pnpm --filter @shoply/mobile android",
     "ios": "pnpm --filter @shoply/mobile ios",
     "web": "pnpm --filter @shoply/mobile web",
+    "dev:web-domain": "pnpm --filter @shoply/web-domain dev",
     "generate:api": "pnpm --filter @shoply/mobile generate:api",
     "analyze:dead-code": "knip --exclude types",
     "typecheck": "turbo run typecheck",

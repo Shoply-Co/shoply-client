@@ -13,6 +13,11 @@ web-build/
 expo-env.d.ts
 apps/*/expo-env.d.ts
 
+# Web
+apps/*/.wrangler/
+.prerender/
+apps/*/.prerender/
+
 # Native
 .kotlin/
 *.orig.*

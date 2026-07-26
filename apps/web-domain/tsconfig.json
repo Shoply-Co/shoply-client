@@ -1,0 +1,20 @@
+{
+  "extends": "@shoply/config/tsconfig/vite",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    },
+    "types": ["vite/client", "node"]
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "hosting/**/*.ts",
+    "worker/**/*.ts",
+    "vite.config.ts",
+    "vite.prerender.config.ts",
+    "vitest.config.ts"
+  ],
+  "exclude": ["node_modules", "dist", ".prerender"]
+}

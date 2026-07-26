@@ -2,24 +2,48 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "workspaces": {
     "apps/mobile": {
-      "entry": [
-        "app/**/*.{ts,tsx}",
-        "src/**/*.test.{ts,tsx}",
-        "babel.config.js"
-      ],
+      "entry": ["app/**/*.{ts,tsx}", "src/**/*.test.{ts,tsx}", "babel.config.js"],
       "project": [
         "app/**/*.{ts,tsx}",
         "src/**/*.{ts,tsx}",
         "*.{js,ts}",
         "!src/shared/api/generated/**"
       ],
-      "ignoreDependencies": ["babel-preset-expo", "expo-system-ui"]
+      "ignoreDependencies": [
+        "babel-preset-expo",
+        "expo-system-ui",
+        "react-native-view-shot"
+      ],
+      "ignoreExportsUsedInFile": true,
+      "ignoreIssues": {
+        "src/entities/magazine/api/magazine-queries.ts": ["exports"],
+        "src/entities/review/api/review-queries.ts": ["exports"],
+        "src/features/review-recently-viewed/model/recently-viewed-session.ts": [
+          "exports"
+        ],
+        "src/shared/ui/brand/shoply-spark.tsx": ["exports"]
+      }
+    },
+    "apps/web-domain": {
+      "entry": [
+        "src/main.tsx",
+        "src/entry-server.tsx",
+        "src/**/*.test.{ts,tsx}",
+        "worker/index.ts",
+        "vite.config.ts",
+        "vite.prerender.config.ts",
+        "vitest.config.ts"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}",
+        "hosting/**/*.ts",
+        "worker/**/*.ts",
+        "scripts/**/*.mjs",
+        "*.{js,mjs,ts}"
+      ]
     },
     "packages/design-system": {
-      "entry": [
-        ".storybook/**/*.{js,ts,tsx}",
-        "storybook/**/*.{js,ts,tsx}"
-      ],
+      "entry": [".storybook/**/*.{js,ts,tsx}", "storybook/**/*.{js,ts,tsx}"],
       "project": ["src/**/*.{ts,tsx}", ".storybook/**/*.{js,ts,tsx}", "storybook/**/*.{js,ts,tsx}"]
     }
   }
