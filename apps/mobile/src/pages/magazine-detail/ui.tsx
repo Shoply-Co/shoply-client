@@ -1,5 +1,4 @@
 import { router, Stack, useLocalSearchParams } from "expo-router";
-import { Image } from "expo-image";
 import {
   ArrowLeft,
   BookmarkPlus,
@@ -19,7 +18,6 @@ import {
   Alert,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   TextInput,
   View
@@ -33,7 +31,6 @@ import {
 } from "@shoply/design-system";
 import {
   useMagazineIssue,
-  useCustomMagazineSources,
   isMagazineGeneratingStatus,
   type MagazineEditorialBlock,
   type MagazineIssue,
@@ -43,7 +40,6 @@ import {
 import {
   useAddMagazineSection,
   useDeleteMagazine,
-  useFillMagazineSlot,
   usePublishMagazine,
   useRegenerateMagazineBlock,
   useUpdateMagazine,
@@ -54,7 +50,6 @@ import { useMagazineSubscription } from "@/features/magazine-subscribe";
 import { useMagazineVisibility } from "@/features/magazine-visibility";
 import { userFacingErrorMessage } from "@/shared/api/errors";
 import type { UpdateMagazineRequest } from "@/shared/api/generated/shoply";
-import { displayNickname } from "@/shared/lib/identity";
 import { goBackOrReplace } from "@/shared/lib/navigation";
 import { ShoplyWordmark } from "@/shared/ui/brand";
 import { MagazineIssueViewer } from "@/widgets/magazine-issue-viewer";
@@ -99,8 +94,7 @@ function editorialBlockLimit(issue: MagazineIssue, block: MagazineEditorialBlock
         )
       )?.layoutOverride
     : null;
-  const limits =
-    MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.cadence][sectionLayout ?? issue.baseLayout];
+  const limits = MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.cadence][sectionLayout ?? issue.baseLayout];
   return block?.blockType === "caption" ? limits.caption : limits.body;
 }
 
@@ -430,16 +424,12 @@ export function MagazineEditPage() {
   const addSection = useAddMagazineSection();
   const updateSection = useUpdateMagazineSection();
   const regenerateBlock = useRegenerateMagazineBlock();
-  const fillSlot = useFillMagazineSlot();
   const publish = usePublishMagazine();
   const [editingBlock, setEditingBlock] = useState<MagazineEditorialBlock | null>(null);
   const [editingSection, setEditingSection] = useState<MagazineSection | null>(null);
-  const [sourcesOpen, setSourcesOpen] = useState(false);
-  const [sourceSlotId, setSourceSlotId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [sectionTitle, setSectionTitle] = useState("");
   const [layoutTransitioning, setLayoutTransitioning] = useState(false);
-  const sourceQuery = useCustomMagazineSources(sourcesOpen);
 
   useEffect(() => {
     if (!editingBlock) return;
@@ -506,10 +496,6 @@ export function MagazineEditPage() {
       </SafeAreaView>
     );
   }
-  const sourceSlotNumber =
-    issue.sections
-      .flatMap((section) => section.items)
-      .findIndex((item) => item.id === sourceSlotId) + 1;
   const editingBlockMaxLength = editorialBlockLimit(issue, editingBlock);
   return (
     <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
@@ -522,10 +508,12 @@ export function MagazineEditPage() {
         onRegenerateBlock={(block) =>
           regenerateBlock.mutate({ issueId: issue.id, blockId: block.id })
         }
-        onSelectReview={(itemId) => {
-          setSourceSlotId(itemId);
-          setSourcesOpen(true);
-        }}
+        onSelectReview={(slotId) =>
+          router.push({
+            pathname: "/magazine/[issueId]/select-review" as never,
+            params: { issueId: issue.id, slotId } as never
+          })
+        }
         header={<EditionStudioHeader issue={issue} />}
         footer={
           <MagazineEditorPanel
@@ -722,132 +710,6 @@ export function MagazineEditPage() {
           />
         </View>
       </KeyboardAwareBottomSheet>
-
-      <KeyboardAwareBottomSheet
-        visible={sourcesOpen}
-        onClose={() => {
-          setSourcesOpen(false);
-          setSourceSlotId(null);
-        }}
-        accessibilityLabel="콘텐츠 선택 닫기"
-        contentStyle={[styles.sourceSheet, { backgroundColor: theme.semantic.color.surface }]}
-      >
-        <View style={styles.sheetHeader}>
-          <View style={{ flex: 1 }}>
-            <ShoplyText variant="caption" color="primary" style={styles.eyebrow}>
-              PLACE A STORY / SLOT {String(Math.max(1, sourceSlotNumber)).padStart(2, "0")}
-            </ShoplyText>
-            <ShoplyText style={styles.sourceSheetTitle}>어떤 장면을 놓을까요?</ShoplyText>
-            <ShoplyText variant="caption" color="textMuted">
-              선택한 리뷰의 사진과 새 에디토리얼 문장이 한 세트로 배치됩니다.
-            </ShoplyText>
-          </View>
-          <Button
-            size="icon"
-            variant="tertiary"
-            accessibilityLabel="콘텐츠 선택 닫기"
-            icon={<X size={18} color={theme.semantic.color.text} />}
-            onPress={() => {
-              setSourcesOpen(false);
-              setSourceSlotId(null);
-            }}
-          />
-        </View>
-        <ScrollView
-          showsVerticalScrollIndicator={false}
-          contentContainerStyle={styles.sourceList}
-          keyboardShouldPersistTaps="handled"
-        >
-          {(sourceQuery.data ?? [])
-            .filter(
-              (source) =>
-                !issue.sections.some((section) =>
-                  section.items.some(
-                    (item) => item.reviewId === source.reviewId && item.id !== sourceSlotId
-                  )
-                )
-            )
-            .map((source) => (
-              <View
-                key={source.reviewId}
-                style={[styles.sourceCard, { borderColor: theme.semantic.color.border }]}
-              >
-                <View
-                  style={[
-                    styles.sourceThumb,
-                    { backgroundColor: theme.semantic.color.surfaceMuted }
-                  ]}
-                >
-                  {source.mediaUrl ? (
-                    <Image
-                      accessibilityLabel="추가할 리뷰 사진"
-                      contentFit="cover"
-                      source={{ uri: source.mediaUrl }}
-                      style={StyleSheet.absoluteFill}
-                    />
-                  ) : null}
-                  <View
-                    style={[
-                      styles.sourceSelectMark,
-                      { backgroundColor: theme.semantic.color.primary }
-                    ]}
-                  >
-                    <ShoplyText
-                      variant="caption"
-                      style={{ color: theme.semantic.color.textInverse }}
-                    >
-                      SELECT
-                    </ShoplyText>
-                  </View>
-                </View>
-                <View style={{ flex: 1, gap: 3 }}>
-                  <ShoplyText variant="labelLg" numberOfLines={2}>
-                    {source.productName ?? source.title ?? "리뷰 아이템"}
-                  </ShoplyText>
-                  <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
-                    {source.brandName ?? "브랜드 미지정"} ·{" "}
-                    {displayNickname(source.authorNickname, "작성자")}
-                  </ShoplyText>
-                </View>
-                <Button
-                  accessibilityLabel={`${source.productName ?? source.title ?? "리뷰"}를 선택한 슬롯에 배치`}
-                  disabled={!sourceSlotId || fillSlot.isPending}
-                  label={
-                    fillSlot.isPending && fillSlot.variables?.reviewId === source.reviewId
-                      ? "문장 작성 중"
-                      : "선택"
-                  }
-                  size="sm"
-                  onPress={async () => {
-                    if (!sourceSlotId) return;
-                    try {
-                      await fillSlot.mutateAsync({
-                        issueId: issue.id,
-                        slotId: sourceSlotId,
-                        reviewId: source.reviewId
-                      });
-                      setSourcesOpen(false);
-                      setSourceSlotId(null);
-                    } catch (error) {
-                      Alert.alert(
-                        "리뷰를 배치하지 못했어요",
-                        userFacingErrorMessage(error, "잠시 후 다시 시도해주세요.")
-                      );
-                    }
-                  }}
-                />
-              </View>
-            ))}
-          {sourceQuery.isPending ? (
-            <ActivityIndicator color={theme.semantic.color.primary} />
-          ) : null}
-          {!sourceQuery.isPending && !(sourceQuery.data ?? []).length ? (
-            <ShoplyText color="textMuted" align="center">
-              추가할 수 있는 리뷰가 아직 없어요.
-            </ShoplyText>
-          ) : null}
-        </ScrollView>
-      </KeyboardAwareBottomSheet>
     </View>
   );
 }
@@ -1018,9 +880,7 @@ function MagazineEditorPanel({
       <EditorInput label="표지 부제" maxLength={45} value={subtitle} onChangeText={setSubtitle} />
       <EditorInput
         label="에디터 레터"
-        maxLength={
-          MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.cadence][issue.baseLayout].editorLetter
-        }
+        maxLength={MAGAZINE_EDITORIAL_TEXT_LIMITS[issue.cadence][issue.baseLayout].editorLetter}
         multiline
         value={letter}
         onChangeText={setLetter}
@@ -1344,36 +1204,6 @@ const styles = StyleSheet.create({
   },
   sheetFooter: { alignItems: "center", flexDirection: "row", justifyContent: "space-between" },
   sheetHeader: { alignItems: "center", flexDirection: "row", gap: 12 },
-  sourceCard: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 8,
-    paddingBottom: 14,
-    width: "48%"
-  },
-  sourceList: { flexDirection: "row", flexWrap: "wrap", gap: 12, paddingBottom: 24 },
-  sourceSelectMark: {
-    bottom: 8,
-    left: 8,
-    paddingHorizontal: 7,
-    paddingVertical: 4,
-    position: "absolute"
-  },
-  sourceSheet: {
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    gap: 16,
-    height: "88%",
-    padding: 20,
-    paddingBottom: Platform.OS === "ios" ? 36 : 22
-  },
-  sourceSheetTitle: {
-    fontFamily: "Georgia",
-    fontSize: 27,
-    fontWeight: "700",
-    letterSpacing: -1,
-    lineHeight: 33
-  },
-  sourceThumb: { aspectRatio: 0.82, overflow: "hidden", width: "100%" },
   state: { alignItems: "center", flex: 1, gap: 14, justifyContent: "center", padding: 24 },
   studioHeader: {
     borderBottomWidth: StyleSheet.hairlineWidth,

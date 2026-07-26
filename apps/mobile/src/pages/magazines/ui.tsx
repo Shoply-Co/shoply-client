@@ -1,8 +1,8 @@
 import * as Haptics from "expo-haptics";
 import { Image } from "expo-image";
 import { router, type Href } from "expo-router";
-import { ChevronRight, Plus, X } from "lucide-react-native";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Plus, X } from "lucide-react-native";
+import { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -14,7 +14,6 @@ import {
   View
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useReducedMotion } from "react-native-reanimated";
 import {
   Button,
   KeyboardAwareBottomSheet,
@@ -39,21 +38,10 @@ import { filterEditions, sortEditionsByRecent } from "./lib/edition-list";
 
 const SCREEN_WIDTH = Dimensions.get("window").width;
 const HERO_WIDTH = Math.min(350, SCREEN_WIDTH - 50);
-const EDITION_GRID_WIDTH = SCREEN_WIDTH - 40;
-const EDITION_GRID_GAP = 10;
-const EDITION_PAGE_GAP = 12;
-const EDITION_FIRST_PAGE_LIMIT = 4;
-const EDITION_OVERFLOW_PAGE_LIMIT = 6;
-const EDITION_NARROW_WIDTH = Math.floor((EDITION_GRID_WIDTH - EDITION_GRID_GAP) * 0.38);
-const EDITION_WIDE_WIDTH = EDITION_GRID_WIDTH - EDITION_GRID_GAP - EDITION_NARROW_WIDTH - 2;
-const EDITION_HALF_WIDTH = Math.floor((EDITION_GRID_WIDTH - EDITION_GRID_GAP - 2) / 2);
-const EDITION_PRIMARY_HEIGHT = 268;
-const EDITION_SECONDARY_HEIGHT = 244;
-const EDITION_ARROW_SIZE = 48;
-const EDITION_ARROW_EDGE_INSET = 8;
-const EDITION_MAX_GRID_HEIGHT =
-  EDITION_PRIMARY_HEIGHT + EDITION_GRID_GAP * 2 + EDITION_SECONDARY_HEIGHT * 2;
-const EDITION_PAGE_SNAP_INTERVAL = EDITION_GRID_WIDTH + EDITION_PAGE_GAP;
+const HERO_HEIGHT = Math.round(HERO_WIDTH * 1.42);
+const EDITION_COVER_WIDTH = Math.min(208, Math.round(SCREEN_WIDTH * 0.54));
+const EDITION_RAIL_GAP = 14;
+const EDITION_SNAP_INTERVAL = EDITION_COVER_WIDTH + EDITION_RAIL_GAP;
 const TEMPLATE_CARD_WIDTH = SCREEN_WIDTH - 56;
 const MAGAZINE_SECTION_LIMIT = 5;
 
@@ -117,9 +105,12 @@ export function MagazinesPage() {
         scrollEventThrottle={32}
         showsVerticalScrollIndicator={false}
       >
-        <EditorialSectionHeading title="매거진" />
+        <EditorialSectionHeading
+          title="취향을 엮는 방식."
+          body="매주, 매달 쌓인 리뷰를 한 권처럼 넘겨보세요."
+        />
         <CadenceSelector value={cadence} onChange={setCadence} />
-        {cadence === "edition" ? (
+        {cadence === "edition" && mineByCadence.edition.length >= 5 ? (
           <View style={styles.editionSearch}>
             <SearchField
               accessibilityLabel="에디션 제목 및 내용 검색"
@@ -136,6 +127,8 @@ export function MagazinesPage() {
 
         {mine.isPending ? (
           <HeroSkeleton />
+        ) : mine.isError ? (
+          <MagazineLoadError onRetry={() => void mine.refetch()} />
         ) : cadence === "edition" ? (
           heroIssues.length || !editionQuery.trim() ? (
             <EditionShelf
@@ -166,7 +159,10 @@ export function MagazinesPage() {
           />
         )}
 
-        <EditorialSectionHeading title="둘러보기" />
+        <EditorialSectionHeading
+          title="다른 취향, 다른 지면."
+          body="쇼플리 사용자들이 고른 리뷰를 새로운 시선으로 만나보세요."
+        />
         <CreatorSelectionRail sourceSurface="creator_discovery" />
       </ScrollView>
 
@@ -178,7 +174,7 @@ export function MagazinesPage() {
       >
         <View style={styles.templateHeader}>
           <View style={{ flex: 1, gap: 3 }}>
-            <ShoplyText variant="caption" color="primary" style={styles.eyebrow}>
+            <ShoplyText variant="caption" color="textMuted" style={styles.eyebrow}>
               SELECT A LAYOUT
             </ShoplyText>
             <ShoplyText style={styles.templateSheetTitle}>첫 지면을 고르세요.</ShoplyText>
@@ -236,14 +232,26 @@ export function MagazinesPage() {
   );
 }
 
-function EditorialSectionHeading({ title }: { title: string }) {
-  const theme = useShoplyTheme();
+function EditorialSectionHeading({
+  eyebrow,
+  title,
+  body
+}: {
+  eyebrow?: string;
+  title: string;
+  body: string;
+}) {
   return (
     <View style={styles.editorialHeading}>
-      <View style={styles.editorialHeadingCopy}>
-        <ShoplyText style={styles.sectionDisplay}>{title}</ShoplyText>
-      </View>
-      <View style={[styles.headingRule, { backgroundColor: theme.semantic.color.borderStrong }]} />
+      {eyebrow ? (
+        <ShoplyText variant="caption" color="textMuted" style={styles.eyebrow}>
+          {eyebrow}
+        </ShoplyText>
+      ) : null}
+      <ShoplyText style={styles.sectionDisplay}>{title}</ShoplyText>
+      <ShoplyText variant="bodyMd" color="textMuted" style={styles.sectionIntro}>
+        {body}
+      </ShoplyText>
     </View>
   );
 }
@@ -307,136 +315,74 @@ function EditionShelf({
   resetKey: string;
 }) {
   const theme = useShoplyTheme();
-  const reduceMotion = useReducedMotion();
-  const scrollRef = useRef<ScrollView>(null);
-  const [activePage, setActivePage] = useState(0);
-  const pages = useMemo(() => paginateEditionIssues(issues), [issues]);
-  const leadingIssueId = issues[0]?.id;
-  const hasOverflow = pages.length > 1;
-  const gridHeight = hasOverflow ? EDITION_MAX_GRID_HEIGHT : editionGridHeight(issues.length);
-
-  useEffect(() => {
-    setActivePage(0);
-    scrollRef.current?.scrollTo({ x: 0, animated: false });
-  }, [leadingIssueId, resetKey]);
-
-  useEffect(() => {
-    const lastPage = Math.max(0, pages.length - 1);
-    if (activePage <= lastPage) return;
-    setActivePage(lastPage);
-    scrollRef.current?.scrollTo({
-      x: lastPage * EDITION_PAGE_SNAP_INTERVAL,
-      animated: false
-    });
-  }, [activePage, pages.length]);
-
-  const moveToNextPage = () => {
-    const nextPage = Math.min(activePage + 1, pages.length - 1);
-    if (nextPage === activePage) return;
-    void Haptics.selectionAsync();
-    scrollRef.current?.scrollTo({
-      x: nextPage * EDITION_PAGE_SNAP_INTERVAL,
-      animated: !reduceMotion
-    });
-    setActivePage(nextPage);
-  };
 
   if (!issues.length) {
-    return (
-      <View accessibilityLabel="내 에디션 목록" style={styles.editionGrid}>
-        <CreateEditionTile onPress={onCreate} />
-        <View style={[styles.editionManifesto, { backgroundColor: "#111722" }]}>
-          <ShoplyText variant="caption" style={styles.inverseText}>
-            YOUR POINT OF VIEW
-          </ShoplyText>
-          <View style={styles.manifestoLines}>
-            <View style={styles.manifestoLineShort} />
-            <View style={styles.manifestoLine} />
-            <View style={styles.manifestoLine} />
-          </View>
-          <ShoplyText style={styles.manifestoTitle}>빈칸부터{`\n`}당신답게.</ShoplyText>
-          <ShoplyText variant="caption" style={styles.inverseMuted}>
-            사진을 고르고, 문장을 다듬고, 직접 발행하세요.
-          </ShoplyText>
-        </View>
-      </View>
-    );
+    return <EditionEmpty onCreate={onCreate} />;
   }
 
   return (
-    <View accessibilityLabel="내 에디션 목록" style={styles.editionShelf}>
+    <View accessibilityLabel="내 에디션 목록" style={styles.editionShelf} key={resetKey}>
+      <View style={styles.editionShelfHeader}>
+        <View style={styles.editionShelfHeading}>
+          <ShoplyText variant="labelLg">내 에디션</ShoplyText>
+          <ShoplyText variant="caption" color="textMuted">
+            {issues.length}권
+          </ShoplyText>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="새 에디션 만들기"
+          hitSlop={4}
+          onPress={onCreate}
+          style={({ pressed }) => [styles.editionCreateAction, { opacity: pressed ? 0.58 : 1 }]}
+        >
+          <Plus size={18} strokeWidth={1.8} color={theme.semantic.color.primary} />
+          <ShoplyText variant="labelMd">새 에디션</ShoplyText>
+        </Pressable>
+      </View>
       <ScrollView
-        ref={scrollRef}
         accessibilityLabel={`내 에디션 ${issues.length}개, 좌우로 넘기기`}
-        contentContainerStyle={styles.editionPagerContent}
+        contentContainerStyle={styles.editionRail}
         decelerationRate="fast"
         disableIntervalMomentum
         directionalLockEnabled
         horizontal
-        onMomentumScrollEnd={(event) => {
-          const page = Math.round(event.nativeEvent.contentOffset.x / EDITION_PAGE_SNAP_INTERVAL);
-          setActivePage(Math.min(Math.max(page, 0), pages.length - 1));
-        }}
         showsHorizontalScrollIndicator={false}
-        snapToInterval={EDITION_PAGE_SNAP_INTERVAL}
-        style={[styles.editionPager, { height: gridHeight }]}
+        snapToInterval={EDITION_SNAP_INTERVAL}
       >
-        {pages.map((page, pageIndex) => (
-          <View
-            key={page[0]?.id ?? `edition-page-${pageIndex}`}
-            accessibilityLabel={`에디션 목록 ${pageIndex + 1}/${pages.length}`}
-            style={[styles.editionPageGrid, { height: gridHeight }]}
-          >
-            {pageIndex === 0 ? <CreateEditionTile onPress={onCreate} /> : null}
-            {page.map((issue, issueIndex) => (
-              <EditionTile
-                key={issue.id}
-                issue={issue}
-                primary={pageIndex === 0 && issueIndex === 0}
-              />
-            ))}
-          </View>
+        {issues.map((issue) => (
+          <EditionTile key={issue.id} issue={issue} />
         ))}
       </ScrollView>
-      {activePage < pages.length - 1 ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`다음 에디션 목록, ${activePage + 2}/${pages.length}`}
-          hitSlop={8}
-          onPress={moveToNextPage}
-          style={({ pressed }) => [
-            styles.editionNextButton,
-            {
-              backgroundColor: theme.semantic.color.surface,
-              borderColor: theme.semantic.color.borderStrong,
-              opacity: pressed ? 0.72 : 0.96,
-              right:
-                activePage === 0
-                  ? 20 + (EDITION_HALF_WIDTH - EDITION_ARROW_SIZE) / 2
-                  : EDITION_ARROW_EDGE_INSET,
-              top:
-                activePage === 0
-                  ? EDITION_PRIMARY_HEIGHT +
-                    EDITION_GRID_GAP * 2 +
-                    EDITION_SECONDARY_HEIGHT +
-                    (EDITION_SECONDARY_HEIGHT - EDITION_ARROW_SIZE) / 2
-                  : Math.max(0, gridHeight / 2 - EDITION_ARROW_SIZE / 2)
-            }
-          ]}
-        >
-          <ChevronRight size={24} strokeWidth={1.8} color={theme.semantic.color.text} />
-        </Pressable>
-      ) : null}
-      {hasOverflow ? (
-        <ShoplyText
-          accessibilityLiveRegion="polite"
-          variant="caption"
-          color="textMuted"
-          style={styles.editionPageCount}
-        >
-          {activePage + 1} / {pages.length}
+    </View>
+  );
+}
+
+function EditionEmpty({ onCreate }: { onCreate: () => void }) {
+  return (
+    <View accessibilityLabel="내 에디션이 아직 없음" style={styles.editionEmpty}>
+      <ShoplyText variant="caption" color="textMuted" style={styles.eyebrow}>
+        MY EDITION
+      </ShoplyText>
+      <View style={styles.editionEmptyCopy}>
+        <ShoplyText style={styles.editionEmptyTitle}>첫 에디션을 만들어보세요.</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          마음에 남은 리뷰를 골라 한 권처럼 모을 수 있어요.
         </ShoplyText>
-      ) : null}
+      </View>
+      <Button label="에디션 만들기" onPress={onCreate} style={styles.editionEmptyAction} />
+    </View>
+  );
+}
+
+function MagazineLoadError({ onRetry }: { onRetry: () => void }) {
+  return (
+    <View accessibilityLiveRegion="polite" style={styles.magazineLoadError}>
+      <ShoplyText variant="titleMd">에디션을 불러오지 못했어요</ShoplyText>
+      <ShoplyText variant="bodyMd" color="textMuted">
+        연결을 확인한 뒤 다시 시도해주세요.
+      </ShoplyText>
+      <Button label="다시 불러오기" variant="tertiary" onPress={onRetry} />
     </View>
   );
 }
@@ -454,140 +400,69 @@ function EditionSearchEmpty({ onClear }: { onClear: () => void }) {
         onPress={onClear}
         style={({ pressed }) => [styles.editionSearchReset, { opacity: pressed ? 0.62 : 1 }]}
       >
-        <ShoplyText variant="labelMd" color="primary">
-          검색어 지우기
-        </ShoplyText>
+        <ShoplyText variant="labelMd">검색어 지우기</ShoplyText>
       </Pressable>
     </View>
   );
 }
 
-function CreateEditionTile({ onPress }: { onPress: () => void }) {
+function EditionTile({ issue }: { issue: MagazineSummary }) {
   const theme = useShoplyTheme();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel="새 에디션 만들기"
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.createEditionTile,
-        {
-          backgroundColor: theme.semantic.color.primarySoft,
-          borderColor: theme.semantic.color.primary,
-          opacity: pressed ? 0.8 : 1
-        }
-      ]}
-    >
-      <View style={styles.createEditionMeta}>
-        <ShoplyText variant="caption" color="primary">
-          CREATE
-        </ShoplyText>
-      </View>
-      <Plus size={58} strokeWidth={1.1} color={theme.semantic.color.primary} />
-      <View style={{ gap: 4 }}>
-        <ShoplyText style={styles.createEditionTitle}>새{`\n`}에디션</ShoplyText>
-        <ShoplyText variant="caption" color="textMuted">
-          세 가지 빈 지면 중 선택
-        </ShoplyText>
-      </View>
-    </Pressable>
-  );
-}
-
-function EditionTile({ issue, primary = false }: { issue: MagazineSummary; primary?: boolean }) {
-  const theme = useShoplyTheme();
+  const hasCover = Boolean(issue.coverImageUrl);
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`${issue.issueLabel}, ${issue.coverTitle ?? "나의 에디션"} 열기`}
       onPress={() => openIssue(issue)}
-      style={({ pressed }) => [
-        styles.editionTile,
-        primary ? styles.editionTilePrimary : styles.editionTileSecondary,
-        { backgroundColor: theme.semantic.color.surfaceMuted, opacity: pressed ? 0.86 : 1 }
-      ]}
+      style={({ pressed }) => [styles.editionTile, { opacity: pressed ? 0.78 : 1 }]}
     >
-      {issue.coverImageUrl ? (
-        <Image
-          accessibilityLabel="에디션 표지"
-          contentFit="cover"
-          source={{ uri: issue.coverImageUrl }}
-          style={StyleSheet.absoluteFill}
-          transition={160}
-        />
-      ) : null}
       <View
         style={[
-          styles.editionTopLine,
+          styles.editionArtwork,
           {
-            borderColor: issue.coverImageUrl
-              ? "rgba(255,255,255,0.74)"
-              : theme.semantic.color.borderStrong
+            backgroundColor: hasCover
+              ? theme.semantic.color.surfaceMuted
+              : theme.semantic.color.primarySoft
           }
         ]}
       >
-        <ShoplyText variant="caption" style={issue.coverImageUrl ? styles.inverseText : undefined}>
-          {issue.issueLabel}
-        </ShoplyText>
-        <View style={styles.editionTopMeta}>
-          <SelectionPrivacyBadge
-            visibility={issue.visibility}
-            inverse={Boolean(issue.coverImageUrl)}
+        {issue.coverImageUrl ? (
+          <Image
+            accessibilityLabel="에디션 표지"
+            contentFit="cover"
+            source={{ uri: issue.coverImageUrl }}
+            style={StyleSheet.absoluteFill}
+            transition={160}
           />
-          <ShoplyText
-            variant="caption"
-            style={
-              issue.coverImageUrl ? styles.inverseText : { color: theme.semantic.color.primary }
-            }
-          >
-            {issue.baseLayout.toUpperCase()}
-          </ShoplyText>
-        </View>
+        ) : (
+          <View style={styles.editionArtworkFallback}>
+            <ShoplyText variant="caption" color="textMuted" style={styles.eyebrow}>
+              {issue.baseLayout.toUpperCase()}
+            </ShoplyText>
+            <ShoplyText style={styles.editionArtworkTitle} numberOfLines={4}>
+              {issue.coverTitle ?? "나의 에디션"}
+            </ShoplyText>
+          </View>
+        )}
       </View>
-      <View
-        style={[
-          styles.editionCopy,
-          issue.coverImageUrl ? { backgroundColor: theme.semantic.color.mediaScrimStrong } : null
-        ]}
-      >
-        <ShoplyText
-          variant="titleMd"
-          style={issue.coverImageUrl ? styles.inverseText : undefined}
-          numberOfLines={2}
-        >
+      <View style={styles.editionCopy}>
+        <ShoplyText variant="labelLg" numberOfLines={2}>
           {issue.coverTitle ?? "나의 에디션"}
         </ShoplyText>
-        <ShoplyText
-          variant="caption"
-          style={
-            issue.coverImageUrl ? styles.inverseText : { color: theme.semantic.color.textMuted }
-          }
-        >
-          {issue.itemCount ? `${issue.itemCount}개의 리뷰` : "빈 지면"}
-        </ShoplyText>
+        <View style={styles.editionMeta}>
+          <ShoplyText
+            variant="caption"
+            color="textMuted"
+            numberOfLines={1}
+            style={styles.editionMetaText}
+          >
+            {issue.issueLabel} · {issue.itemCount ? `${issue.itemCount}개의 리뷰` : "빈 지면"}
+          </ShoplyText>
+          <SelectionPrivacyBadge visibility={issue.visibility} />
+        </View>
       </View>
     </Pressable>
   );
-}
-
-function paginateEditionIssues(issues: MagazineSummary[]) {
-  const pages = [issues.slice(0, EDITION_FIRST_PAGE_LIMIT)];
-  for (
-    let index = EDITION_FIRST_PAGE_LIMIT;
-    index < issues.length;
-    index += EDITION_OVERFLOW_PAGE_LIMIT
-  ) {
-    pages.push(issues.slice(index, index + EDITION_OVERFLOW_PAGE_LIMIT));
-  }
-  return pages;
-}
-
-function editionGridHeight(issueCount: number) {
-  if (issueCount <= 1) return EDITION_PRIMARY_HEIGHT;
-  if (issueCount <= 3) {
-    return EDITION_PRIMARY_HEIGHT + EDITION_GRID_GAP + EDITION_SECONDARY_HEIGHT;
-  }
-  return EDITION_MAX_GRID_HEIGHT;
 }
 
 function TemplateCard({
@@ -599,7 +474,6 @@ function TemplateCard({
   disabled: boolean;
   onPress: () => void;
 }) {
-  const theme = useShoplyTheme();
   const copy =
     layout === "atelier"
       ? ["Atelier", "큰 사진과 비대칭 여백", "하이패션 에디토리얼"]
@@ -614,12 +488,12 @@ function TemplateCard({
       onPress={onPress}
       style={({ pressed }) => [
         styles.templateCard,
-        { borderColor: theme.semantic.color.border, opacity: disabled ? 0.5 : pressed ? 0.8 : 1 }
+        { opacity: disabled ? 0.5 : pressed ? 0.76 : 1 }
       ]}
     >
       <View style={styles.templateCardTop}>
         <View>
-          <ShoplyText variant="caption" color="primary">
+          <ShoplyText variant="caption" color="textMuted">
             0{layout === "atelier" ? 1 : layout === "zine" ? 2 : 3} / TEMPLATE
           </ShoplyText>
           <ShoplyText
@@ -636,13 +510,9 @@ function TemplateCard({
       <TemplatePreview layout={layout} />
       <View style={styles.templateCopy}>
         <ShoplyText variant="bodyMd">{copy[1]}</ShoplyText>
-        <View style={[styles.templateSelect, { backgroundColor: theme.semantic.color.primary }]}>
-          <ShoplyText variant="labelMd" style={styles.inverseText}>
-            이 지면으로 시작
-          </ShoplyText>
-          <ShoplyText variant="labelMd" style={styles.inverseText}>
-            →
-          </ShoplyText>
+        <View style={styles.templateSelect}>
+          <ShoplyText variant="labelMd">이 지면으로 시작</ShoplyText>
+          <ShoplyText variant="labelMd">→</ShoplyText>
         </View>
       </View>
     </Pressable>
@@ -652,17 +522,9 @@ function TemplateCard({
 function TemplatePreview({ layout }: { layout: MagazineLayout }) {
   const theme = useShoplyTheme();
   return (
-    <View
-      style={[
-        styles.templatePreview,
-        {
-          backgroundColor: theme.semantic.color.surfaceMuted,
-          borderColor: theme.semantic.color.borderStrong
-        }
-      ]}
-    >
+    <View style={[styles.templatePreview, { backgroundColor: theme.semantic.color.surfaceMuted }]}>
       <View style={[styles.previewMasthead, { borderColor: theme.semantic.color.borderStrong }]}>
-        <ShoplyText variant="caption" color="primary">
+        <ShoplyText variant="caption" color="textMuted">
           SHOPLY / EDITIONS
         </ShoplyText>
         <ShoplyText variant="caption" color="textMuted">
@@ -712,7 +574,7 @@ function TemplatePreview({ layout }: { layout: MagazineLayout }) {
               { backgroundColor: theme.semantic.color.borderStrong }
             ]}
           />
-          <ShoplyText style={[styles.previewZineType, { color: theme.semantic.color.primary }]}>
+          <ShoplyText style={[styles.previewZineType, { color: theme.semantic.color.textMuted }]}>
             NEW / VIEW
           </ShoplyText>
           <View style={[styles.previewZineRule, { backgroundColor: theme.semantic.color.text }]} />
@@ -750,6 +612,8 @@ function TemplatePreview({ layout }: { layout: MagazineLayout }) {
 function HeroCover({ issue }: { issue: MagazineSummary }) {
   const theme = useShoplyTheme();
   const generating = isMagazineGeneratingStatus(issue.status);
+  const coverImageUrl = issue.coverImageUrl;
+  const hasArtwork = Boolean(coverImageUrl) && !generating;
   return (
     <Pressable
       accessibilityRole="button"
@@ -757,30 +621,40 @@ function HeroCover({ issue }: { issue: MagazineSummary }) {
       onPress={() => openIssue(issue)}
       style={({ pressed }) => [
         styles.heroCard,
+        theme.semantic.shadow.subtle,
         { opacity: pressed ? 0.9 : 1, backgroundColor: theme.semantic.color.surfaceMuted }
       ]}
     >
-      {issue.coverImageUrl && !generating ? (
+      {coverImageUrl && !generating ? (
         <Image
           accessibilityLabel="매거진 표지"
           contentFit="cover"
-          source={{ uri: issue.coverImageUrl }}
+          source={{ uri: coverImageUrl }}
           style={StyleSheet.absoluteFill}
           transition={180}
         />
       ) : null}
-      <View style={styles.heroTop}>
+      <View
+        style={[
+          styles.heroTop,
+          {
+            borderBottomColor: hasArtwork
+              ? "rgba(255,255,255,0.65)"
+              : theme.semantic.color.borderStrong
+          }
+        ]}
+      >
         <ShoplyText
           variant="caption"
-          style={generating ? { color: theme.semantic.color.primary } : styles.inverseText}
+          style={hasArtwork ? styles.inverseText : { color: theme.semantic.color.textMuted }}
         >
           {issue.issueLabel}
         </ShoplyText>
         <View style={styles.heroTopMeta}>
-          <SelectionPrivacyBadge visibility={issue.visibility} inverse={!generating} />
+          <SelectionPrivacyBadge visibility={issue.visibility} inverse={hasArtwork} />
           <ShoplyText
             variant="caption"
-            style={generating ? { color: theme.semantic.color.primary } : styles.inverseText}
+            style={hasArtwork ? styles.inverseText : { color: theme.semantic.color.textMuted }}
           >
             {generating ? "EDITING" : issue.baseLayout.toUpperCase()}
           </ShoplyText>
@@ -825,7 +699,7 @@ function EmptyShelf({ title, body }: { title: string; body: string }) {
 function HeroSkeleton() {
   return (
     <View style={{ paddingHorizontal: 20 }}>
-      <Skeleton height={500} radius={4} />
+      <Skeleton height={HERO_HEIGHT} radius={24} />
     </View>
   );
 }
@@ -845,39 +719,23 @@ function openIssue(issue: MagazineSummary) {
 const styles = StyleSheet.create({
   atelierPreviewBody: { flex: 1, padding: 12 },
   cadenceIndex: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderTopWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
-    marginBottom: 18,
-    marginHorizontal: 20
+    gap: 20,
+    marginBottom: 22,
+    marginHorizontal: 20,
+    paddingTop: 2
   },
   cadenceTab: {
     alignItems: "center",
     borderBottomWidth: 2,
     borderBottomColor: "transparent",
-    flex: 1,
     flexDirection: "row",
     gap: 8,
     justifyContent: "center",
-    minHeight: 52
+    minHeight: 44,
+    paddingHorizontal: 2
   },
   content: { paddingBottom: 132 },
-  createEditionMeta: { flexDirection: "row", width: "100%" },
-  createEditionTile: {
-    borderStyle: "dashed",
-    borderWidth: 1.5,
-    height: EDITION_PRIMARY_HEIGHT,
-    justifyContent: "space-between",
-    padding: 14,
-    width: EDITION_NARROW_WIDTH
-  },
-  createEditionTitle: {
-    fontFamily: "Georgia",
-    fontSize: 25,
-    fontWeight: "700",
-    letterSpacing: -1,
-    lineHeight: 27
-  },
   creatingRow: {
     alignItems: "center",
     flexDirection: "row",
@@ -892,82 +750,114 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     padding: 12
   },
-  editionCopy: { gap: 3, padding: 11 },
-  editionGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: EDITION_GRID_GAP,
-    paddingHorizontal: 20
+  editionArtwork: {
+    aspectRatio: 0.78,
+    borderRadius: 18,
+    overflow: "hidden",
+    width: "100%"
   },
-  editionNextButton: {
+  editionArtworkFallback: {
+    flex: 1,
+    justifyContent: "space-between",
+    padding: 18
+  },
+  editionArtworkTitle: {
+    fontSize: 27,
+    fontWeight: "800",
+    letterSpacing: -1,
+    lineHeight: 33
+  },
+  editionCopy: { gap: 6, paddingTop: 10 },
+  editionCreateAction: {
     alignItems: "center",
-    borderRadius: EDITION_ARROW_SIZE / 2,
-    borderWidth: StyleSheet.hairlineWidth,
-    height: EDITION_ARROW_SIZE,
-    justifyContent: "center",
-    position: "absolute",
-    right: EDITION_ARROW_EDGE_INSET,
-    shadowColor: "#000000",
-    shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.14,
-    shadowRadius: 8,
-    width: EDITION_ARROW_SIZE
-  },
-  editionPageCount: { marginTop: 8, textAlign: "center" },
-  editionPageGrid: {
-    alignContent: "flex-start",
     flexDirection: "row",
-    flexWrap: "wrap",
-    gap: EDITION_GRID_GAP,
-    width: EDITION_GRID_WIDTH
+    gap: 5,
+    justifyContent: "center",
+    minHeight: 44
   },
-  editionPager: { flexGrow: 0 },
-  editionPagerContent: {
-    gap: EDITION_PAGE_GAP,
+  editionEmpty: {
+    alignItems: "flex-start",
+    gap: 18,
+    marginHorizontal: 20,
+    minHeight: 232,
+    paddingVertical: 28
+  },
+  editionEmptyAction: {
+    alignSelf: "flex-start",
+    minHeight: 46,
+    paddingHorizontal: 18
+  },
+  editionEmptyCopy: {
+    gap: 7,
+    maxWidth: 300
+  },
+  editionEmptyTitle: {
+    fontSize: 28,
+    fontWeight: "800",
+    letterSpacing: -1,
+    lineHeight: 35
+  },
+  editionMeta: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 6
+  },
+  editionMetaText: {
+    flexShrink: 1
+  },
+  editionRail: {
+    gap: EDITION_RAIL_GAP,
     paddingHorizontal: 20
   },
-  editionSearch: { marginBottom: 18, marginHorizontal: 20 },
+  editionSearch: { marginBottom: 20, marginHorizontal: 20 },
   editionSearchEmpty: { gap: 6, marginHorizontal: 20, minHeight: 180, paddingVertical: 44 },
   editionSearchReset: { justifyContent: "center", marginTop: 6, minHeight: 44 },
-  editionShelf: { position: "relative" },
-  editionManifesto: {
-    height: 268,
-    justifyContent: "space-between",
-    overflow: "hidden",
-    padding: 16,
-    width: EDITION_WIDE_WIDTH
+  editionShelf: {
+    gap: 12
   },
-  editionTile: { justifyContent: "space-between", overflow: "hidden", padding: 10 },
-  editionTilePrimary: { height: EDITION_PRIMARY_HEIGHT, width: EDITION_WIDE_WIDTH },
-  editionTileSecondary: { height: EDITION_SECONDARY_HEIGHT, width: EDITION_HALF_WIDTH },
-  editionTopLine: {
-    borderBottomWidth: 1,
-    flexDirection: "row",
-    justifyContent: "space-between",
-    paddingBottom: 6
-  },
-  editionTopMeta: { alignItems: "center", flexDirection: "row", gap: 6 },
-  editorialHeading: {
+  editionShelfHeader: {
     alignItems: "center",
     flexDirection: "row",
-    gap: 10,
+    justifyContent: "space-between",
+    marginHorizontal: 20
+  },
+  editionShelfHeading: {
+    alignItems: "baseline",
+    flexDirection: "row",
+    gap: 7
+  },
+  editionTile: {
+    width: EDITION_COVER_WIDTH
+  },
+  editorialHeading: {
+    alignItems: "flex-start",
+    gap: 5,
     marginHorizontal: 20,
-    paddingBottom: 16,
-    paddingTop: 54
+    maxWidth: 360,
+    paddingBottom: 20,
+    paddingTop: 44
   },
   editorialHeadingCopy: { gap: 1 },
   empty: { gap: 6, marginHorizontal: 20, minHeight: 116, paddingVertical: 32 },
   eyebrow: { letterSpacing: 1.5 },
   headingRule: { flex: 1, height: StyleSheet.hairlineWidth, marginLeft: 4 },
   heroCard: {
-    height: 520,
+    borderRadius: 24,
+    height: HERO_HEIGHT,
     justifyContent: "space-between",
     marginRight: 14,
     overflow: "hidden",
     padding: 16,
     width: HERO_WIDTH
   },
-  heroCopy: { gap: 7, marginLeft: 18, padding: 16 },
+  heroCopy: {
+    alignSelf: "flex-start",
+    borderRadius: 18,
+    gap: 7,
+    marginHorizontal: 2,
+    maxWidth: "94%",
+    padding: 16
+  },
   generatingCopy: {
     alignItems: "center",
     flex: 1,
@@ -975,18 +865,16 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 28
   },
-  generatingTitle: { fontFamily: "Georgia", fontSize: 32, fontWeight: "700", lineHeight: 38 },
+  generatingTitle: { fontSize: 30, fontWeight: "800", letterSpacing: -1, lineHeight: 38 },
   heroList: { paddingHorizontal: 20 },
   heroTitle: {
     color: "#FFFFFF",
-    fontFamily: "Georgia",
-    fontSize: 34,
-    fontWeight: "700",
+    fontSize: 31,
+    fontWeight: "800",
     letterSpacing: -1.4,
     lineHeight: 37
   },
   heroTop: {
-    borderBottomColor: "rgba(255,255,255,0.65)",
     borderBottomWidth: 1,
     flexDirection: "row",
     justifyContent: "space-between",
@@ -994,18 +882,6 @@ const styles = StyleSheet.create({
   },
   heroTopMeta: { alignItems: "center", flexDirection: "row", gap: 7 },
   inverseText: { color: "#FFFFFF" },
-  inverseMuted: { color: "rgba(255,255,255,0.65)" },
-  manifestoLine: { backgroundColor: "rgba(255,255,255,0.22)", height: 1, width: "100%" },
-  manifestoLines: { gap: 7 },
-  manifestoLineShort: { backgroundColor: "rgba(255,255,255,0.5)", height: 2, width: "48%" },
-  manifestoTitle: {
-    color: "#FFFFFF",
-    fontFamily: "Georgia",
-    fontSize: 31,
-    fontWeight: "700",
-    letterSpacing: -1.1,
-    lineHeight: 34
-  },
   previewHeadline: { height: 8, width: "88%" },
   previewMasthead: {
     borderBottomWidth: StyleSheet.hairlineWidth,
@@ -1064,18 +940,25 @@ const styles = StyleSheet.create({
     transform: [{ rotate: "-4deg" }]
   },
   sectionDisplay: {
-    fontFamily: "Georgia",
-    fontSize: 31,
-    fontWeight: "700",
+    fontSize: 30,
+    fontWeight: "800",
     letterSpacing: -1,
-    lineHeight: 36
+    lineHeight: 38
+  },
+  sectionIntro: {
+    maxWidth: 330
+  },
+  magazineLoadError: {
+    alignItems: "flex-start",
+    gap: 8,
+    marginHorizontal: 20,
+    minHeight: 220,
+    paddingVertical: 42
   },
   templateCard: {
-    borderWidth: 1,
     gap: 12,
-    height: 470,
+    height: 452,
     marginRight: 12,
-    padding: 12,
     width: TEMPLATE_CARD_WIDTH
   },
   templateCardTop: {
@@ -1099,13 +982,17 @@ const styles = StyleSheet.create({
     letterSpacing: -2,
     textTransform: "uppercase"
   },
-  templatePreview: { borderWidth: StyleSheet.hairlineWidth, height: 292, overflow: "hidden" },
+  templatePreview: {
+    borderRadius: 20,
+    height: 292,
+    overflow: "hidden"
+  },
   templateSelect: {
     alignItems: "center",
     flexDirection: "row",
     justifyContent: "space-between",
     minHeight: 44,
-    paddingHorizontal: 14
+    paddingHorizontal: 2
   },
   templateSheet: {
     borderTopLeftRadius: 24,

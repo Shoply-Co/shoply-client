@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { ActivityIndicator, View } from "react-native";
 import { useLocalSearchParams } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -22,6 +22,16 @@ export function MagazineReviewDetailPage() {
   );
   const reviewIds = useMemo(() => reviewSummaries.map((review) => review.id), [reviewSummaries]);
   const activeReviewId = reviewId && reviewIds.includes(reviewId) ? reviewId : reviewIds[0];
+  const handleBack = useCallback(() => {
+    if (!issueId) {
+      goBackOrReplace("/(tabs)/shoply");
+      return;
+    }
+    goBackOrReplace({
+      pathname: "/magazine/[issueId]",
+      params: { issueId }
+    });
+  }, [issueId]);
 
   if (issueQuery.isPending) {
     return (
@@ -55,15 +65,7 @@ export function MagazineReviewDetailPage() {
           <ShoplyText color="textMuted" align="center">
             {userFacingErrorMessage(issueQuery.error, "매거진에 표시할 리뷰가 없습니다.")}
           </ShoplyText>
-          <Button
-            label="매거진으로 돌아가기"
-            onPress={() =>
-              goBackOrReplace({
-                pathname: "/magazine/[issueId]",
-                params: { issueId: issueId ?? "" }
-              })
-            }
-          />
+          <Button label="매거진으로 돌아가기" onPress={handleBack} />
         </View>
       </SafeAreaView>
     );
@@ -75,6 +77,7 @@ export function MagazineReviewDetailPage() {
       reviewIds={reviewIds}
       reviewSummaries={reviewSummaries}
       sourceSurfaceOverride="magazine_detail"
+      onBack={handleBack}
     />
   );
 }
