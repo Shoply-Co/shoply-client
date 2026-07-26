@@ -9,6 +9,12 @@ export const createComponentTokens = (semantic: SemanticTokens) =>
         text: semantic.color.textInverse,
         border: semantic.color.primary
       },
+      onPrimary: {
+        background: semantic.color.textInverse,
+        pressedBackground: semantic.color.whiteStroke,
+        text: semantic.color.primary,
+        border: semantic.color.textInverse
+      },
       secondary: {
         background: semantic.color.primarySoft,
         pressedBackground: semantic.color.surfaceMuted,
@@ -44,6 +50,9 @@ export const createComponentTokens = (semantic: SemanticTokens) =>
       selectedBackground: semantic.color.primarySoft,
       selectedText: semantic.color.primary,
       selectedBorder: semantic.color.primary,
+      selectedSolidBackground: semantic.color.primary,
+      selectedSolidText: semantic.color.textInverse,
+      selectedSolidBorder: semantic.color.primary,
       background: semantic.color.surfaceMuted,
       text: semantic.color.text,
       border: semantic.color.border

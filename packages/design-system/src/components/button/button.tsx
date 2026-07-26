@@ -8,11 +8,17 @@ import {
   View,
   ViewStyle
 } from "react-native";
-import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming
+} from "react-native-reanimated";
 import { ShoplyText } from "../../primitives/text";
 import { useShoplyTheme } from "../../themes/theme-provider";
 
-export type ButtonVariant = "primary" | "secondary" | "tertiary" | "ghost" | "danger" | "text";
+export type ButtonVariant =
+  "primary" | "onPrimary" | "secondary" | "tertiary" | "ghost" | "danger" | "text";
 export type ButtonSize = "sm" | "md" | "lg" | "icon";
 
 interface ButtonProps extends Omit<PressableProps, "style"> {

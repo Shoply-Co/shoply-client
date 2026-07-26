@@ -1,18 +1,32 @@
 import { Pressable, PressableProps, StyleProp, ViewStyle } from "react-native";
-import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming
+} from "react-native-reanimated";
 import { ShoplyText } from "../../primitives/text";
 import { useShoplyTheme } from "../../themes/theme-provider";
 
 interface ChipProps extends Omit<PressableProps, "style"> {
   label: string;
   selected?: boolean;
+  selectedVariant?: "soft" | "solid";
   style?: StyleProp<ViewStyle>;
 }
 
-export function Chip({ label, selected = false, disabled, style, ...props }: ChipProps) {
+export function Chip({
+  label,
+  selected = false,
+  selectedVariant = "soft",
+  disabled,
+  style,
+  ...props
+}: ChipProps) {
   const theme = useShoplyTheme();
   const token = theme.component.chip;
   const scale = useSharedValue(1);
+  const solidSelected = selected && selectedVariant === "solid";
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ scale: scale.value }]
@@ -35,8 +49,16 @@ export function Chip({ label, selected = false, disabled, style, ...props }: Chi
       style={[
         {
           alignItems: "center",
-          backgroundColor: selected ? token.selectedBackground : token.background,
-          borderColor: selected ? token.selectedBorder : token.border,
+          backgroundColor: solidSelected
+            ? token.selectedSolidBackground
+            : selected
+              ? token.selectedBackground
+              : token.background,
+          borderColor: solidSelected
+            ? token.selectedSolidBorder
+            : selected
+              ? token.selectedBorder
+              : token.border,
           borderRadius: theme.semantic.radius.pill,
           borderWidth: 1,
           minHeight: 36,
@@ -50,7 +72,13 @@ export function Chip({ label, selected = false, disabled, style, ...props }: Chi
       <Animated.View style={animatedStyle}>
         <ShoplyText
           variant="labelMd"
-          style={{ color: selected ? token.selectedText : token.text }}
+          style={{
+            color: solidSelected
+              ? token.selectedSolidText
+              : selected
+                ? token.selectedText
+                : token.text
+          }}
           numberOfLines={1}
         >
           {label}
