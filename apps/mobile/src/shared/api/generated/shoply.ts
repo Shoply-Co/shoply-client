@@ -1576,6 +1576,12 @@ export type RankingScorePayloadComponents = {
   quality?: number;
   contentQuality?: number;
   mediaQuality?: number;
+  /**
+     * Positive-only ai_band signal multiplied by current media coverage; the home ranker applies weight 0.054 independently from base quality.
+     * @minimum 0
+     * @maximum 1
+     */
+  scheduledMediaQualityBonus?: number;
   proofQuality?: number;
   linkQuality?: number;
   structureQuality?: number;
