@@ -32,12 +32,15 @@ import {
   setReviewDetailFeedContext,
   type ReviewSummary,
   useReviewActivityState,
+  useReviewListFilterSkeleton,
+  useReviewTileCohortReadiness,
   useReviewTileVideoPreview,
   useReviewTileViewabilityRefresh,
   useSearchReviews
 } from "@/entities/review";
 import { useSession } from "@/app/providers/session-provider";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useRecentlyViewedReviewIds } from "@/features/review-recently-viewed";
+import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
 import { useScrollResponsiveChrome } from "@/shared/ui/scroll-responsive-chrome";
 
 const priceRanges = [
@@ -49,13 +52,15 @@ const priceRanges = [
 ] as const;
 
 type PriceRangeId = (typeof priceRanges)[number]["id"];
+const SEARCH_INITIAL_MEDIA_COHORT_COUNT = 9;
+const SEARCH_FILTER_MEDIA_TIMEOUT_MS = 900;
 
 export function SearchResultList() {
   const theme = useShoplyTheme();
   const scrollMotion = useScrollResponsiveChrome();
-  const insets = useSafeAreaInsets();
   const screenIsFocused = useIsFocused();
   const { user } = useSession();
+  const recentlyViewedReviewIds = useRecentlyViewedReviewIds(user?.id);
   const listRef = useRef<FlashListRef<ReviewSummary>>(null);
   const params = useLocalSearchParams<{ q?: string | string[] }>();
   const initialQuery = routeQuery(params.q);
@@ -82,6 +87,7 @@ export function SearchResultList() {
   const [pullRefreshing, setPullRefreshing] = useState(false);
   const [searchInputLoading, setSearchInputLoading] = useState(Boolean(initialQuery.trim()));
   const pullRefreshSawFetchRef = useRef(false);
+  const pullRefreshScopeKeyRef = useRef<string | null>(null);
   const scrollOffsetRef = useRef(0);
   const categoryQuery = useReviewCategoryTree();
   const categoryOptions = categoryQuery.data ?? [];
@@ -151,13 +157,23 @@ export function SearchResultList() {
   });
   const searchQuery = useSearchReviews(reviewFilters, refreshSeed);
   const { data: serverReviews = [], isError, isFetching, refetch } = searchQuery;
-  const showGridSkeleton = searchQuery.isPending && !serverReviews.length;
+  const refreshingCurrentScope =
+    pullRefreshing && pullRefreshScopeKeyRef.current === scrollResetKey;
+  const showGridSkeleton =
+    !refreshingCurrentScope && (searchQuery.isPending || searchQuery.isPlaceholderData);
   const searchInFlight =
-    !pullRefreshing && !searchQuery.isFetchingNextPage && searchInputLoading && isFetching;
+    !refreshingCurrentScope && !searchQuery.isFetchingNextPage && searchInputLoading && isFetching;
 
   useEffect(() => {
     if (!pullRefreshing) {
       pullRefreshSawFetchRef.current = false;
+      pullRefreshScopeKeyRef.current = null;
+      return;
+    }
+    if (pullRefreshScopeKeyRef.current !== scrollResetKey) {
+      pullRefreshSawFetchRef.current = false;
+      pullRefreshScopeKeyRef.current = null;
+      setPullRefreshing(false);
       return;
     }
     if (searchQuery.isFetching && !searchQuery.isFetchingNextPage) {
@@ -167,8 +183,9 @@ export function SearchResultList() {
     if (pullRefreshSawFetchRef.current) {
       setPullRefreshing(false);
       pullRefreshSawFetchRef.current = false;
+      pullRefreshScopeKeyRef.current = null;
     }
-  }, [pullRefreshing, searchQuery.isFetching, searchQuery.isFetchingNextPage]);
+  }, [pullRefreshing, scrollResetKey, searchQuery.isFetching, searchQuery.isFetchingNextPage]);
 
   useEffect(() => {
     const nextQuery = routeQuery(params.q);
@@ -352,10 +369,21 @@ export function SearchResultList() {
       : null;
   const terminalFallbackAction =
     searchFallback?.selectedLevel === "category_only" ? searchFallback.terminalAction : null;
-  const videoPreview = useReviewTileVideoPreview({
-    enabled: screenIsFocused && !filtersOpen,
+  const initialMediaCohort = useReviewTileCohortReadiness({
+    enabled: screenIsFocused && !filtersOpen && !showGridSkeleton && displayedData.length > 0,
+    initialItemCount: SEARCH_INITIAL_MEDIA_COHORT_COUNT,
     reviews: displayedData,
-    prewarmItemCount: 3
+    timeoutMs: SEARCH_FILTER_MEDIA_TIMEOUT_MS
+  });
+  const filterTransitioning = useReviewListFilterSkeleton(scrollResetKey, {
+    ready: !showGridSkeleton && initialMediaCohort.revealed
+  });
+  const videoPreview = useReviewTileVideoPreview({
+    enabled: screenIsFocused && !filtersOpen && !filterTransitioning && initialMediaCohort.revealed,
+    mountEnabled: screenIsFocused,
+    initialMountItemCount: SEARCH_INITIAL_MEDIA_COHORT_COUNT,
+    reviews: displayedData,
+    prewarmItemCount: filtersOpen ? 0 : 3
   });
   const previewDataIdentity = useMemo(
     () => getReviewTileDatasetIdentity(displayedData),
@@ -403,161 +431,197 @@ export function SearchResultList() {
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.semantic.color.background }}>
-      <FlashList
-        ref={listRef}
-        data={showGridSkeleton ? [] : displayedData}
-        numColumns={3}
-        extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
-          ":"
-        )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}`}
-        keyExtractor={(item) => item.id}
-        maintainVisibleContentPosition={{ disabled: true }}
-        drawDistance={900}
-        getItemType={getReviewTileItemType}
-        maxItemsInRecyclePool={18}
-        viewabilityConfig={videoPreview.viewabilityConfig}
-        onViewableItemsChanged={videoPreview.onViewableItemsChanged}
-        onScroll={(event) => {
-          const nextOffset = Math.max(0, event.nativeEvent.contentOffset.y);
-          scrollMotion?.reportScrollOffset(nextOffset);
-          const previousOffset = scrollOffsetRef.current;
-          if (nextOffset > previousOffset) {
-            videoPreview.updatePrewarmDirection("forward");
-          } else if (nextOffset < previousOffset) {
-            videoPreview.updatePrewarmDirection("backward");
-          }
-          scrollOffsetRef.current = nextOffset;
-        }}
-        scrollEventThrottle={32}
-        ListHeaderComponent={
-          <View style={[styles.headerWrap, { paddingTop: insets.top + 8 }]}>
-            <View style={styles.searchRow}>
-              <View style={{ flex: 1 }}>
-                <SearchField
-                  value={query}
-                  onChangeText={(value) => {
-                    setQuery(value);
-                  }}
-                  onClear={clearSearch}
-                  onSubmitEditing={submitSearch}
-                  placeholder="검색"
-                  returnKeyType="search"
-                  loading={searchInFlight}
-                />
+      <AdaptiveStickyHeader includeTopInset>
+        <View style={styles.searchRow}>
+          <View style={{ flex: 1 }}>
+            <SearchField
+              value={query}
+              onChangeText={(value) => {
+                setQuery(value);
+              }}
+              onClear={clearSearch}
+              onSubmitEditing={submitSearch}
+              placeholder="검색"
+              returnKeyType="search"
+              loading={searchInFlight}
+            />
+          </View>
+          <Button
+            size="icon"
+            variant={activeFilterCount ? "primary" : "secondary"}
+            accessibilityLabel="검색 필터 열기"
+            icon={
+              <SlidersHorizontal
+                size={19}
+                color={activeFilterCount ? "white" : theme.semantic.color.primary}
+              />
+            }
+            onPress={openFilters}
+          />
+        </View>
+      </AdaptiveStickyHeader>
+      <View style={styles.resultStage}>
+        <FlashList
+          ref={listRef}
+          data={showGridSkeleton ? [] : displayedData}
+          numColumns={3}
+          extraData={`${user?.id ?? "guest"}|${[...videoPreview.activePreviewReviewIds].join(
+            ":"
+          )}|${[...videoPreview.mountedPreviewReviewIds].join(":")}|${[
+            ...recentlyViewedReviewIds
+          ].join(":")}|${initialMediaCohort.revealed ? "media-ready" : "media-preparing"}|${
+            filterTransitioning ? "filter-hidden" : "filter-visible"
+          }`}
+          keyExtractor={(item) => item.id}
+          maintainVisibleContentPosition={{ disabled: true }}
+          drawDistance={900}
+          getItemType={getReviewTileItemType}
+          maxItemsInRecyclePool={18}
+          viewabilityConfig={videoPreview.viewabilityConfig}
+          onViewableItemsChanged={videoPreview.onViewableItemsChanged}
+          onScroll={(event) => {
+            const nextOffset = Math.max(0, event.nativeEvent.contentOffset.y);
+            scrollMotion?.reportScrollOffset(nextOffset);
+            const previousOffset = scrollOffsetRef.current;
+            if (nextOffset > previousOffset) {
+              videoPreview.updatePrewarmDirection("forward");
+            } else if (nextOffset < previousOffset) {
+              videoPreview.updatePrewarmDirection("backward");
+            }
+            scrollOffsetRef.current = nextOffset;
+          }}
+          scrollEventThrottle={32}
+          ListHeaderComponent={
+            fallbackNotice && displayedData.length ? (
+              <View style={styles.fallbackWrap}>
+                <View
+                  accessibilityRole="text"
+                  style={[
+                    styles.fallbackNotice,
+                    { backgroundColor: theme.semantic.color.surfaceMuted }
+                  ]}
+                >
+                  <ShoplyText variant="labelLg">관련 결과</ShoplyText>
+                  <ShoplyText variant="caption" color="textMuted">
+                    {fallbackNotice}
+                  </ShoplyText>
+                </View>
               </View>
-              <Button
-                size="icon"
-                variant={activeFilterCount ? "primary" : "secondary"}
-                accessibilityLabel="검색 필터 열기"
-                icon={
-                  <SlidersHorizontal
-                    size={19}
-                    color={activeFilterCount ? "white" : theme.semantic.color.primary}
-                  />
-                }
-                onPress={() => {
-                  openFilters();
-                }}
+            ) : null
+          }
+          renderItem={({ item, index }) => (
+            <View
+              accessibilityElementsHidden={filterTransitioning}
+              importantForAccessibility={filterTransitioning ? "no-hide-descendants" : "auto"}
+              pointerEvents={filterTransitioning ? "none" : "auto"}
+              style={styles.filterTransitionItem}
+            >
+              <ReviewTile
+                review={item}
+                columns={3}
+                viewerUserId={user?.id}
+                recentlyViewed={recentlyViewedReviewIds.has(item.id)}
+                videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
+                videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
+                onMediaReady={initialMediaCohort.markReviewMediaTerminal}
+                onPress={() => openReviewDetail(item.id, index)}
               />
             </View>
-            {fallbackNotice && displayedData.length ? (
-              <View
-                accessibilityRole="text"
-                style={[
-                  styles.fallbackNotice,
-                  { backgroundColor: theme.semantic.color.surfaceMuted }
-                ]}
-              >
-                <ShoplyText variant="labelLg">관련 결과</ShoplyText>
-                <ShoplyText variant="caption" color="textMuted">
-                  {fallbackNotice}
-                </ShoplyText>
-              </View>
-            ) : null}
-          </View>
-        }
-        renderItem={({ item, index }) => (
-          <ReviewTile
-            review={item}
-            columns={3}
-            viewerUserId={user?.id}
-            videoPreviewActive={videoPreview.activePreviewReviewIds.has(item.id)}
-            videoPreviewMounted={videoPreview.mountedPreviewReviewIds.has(item.id)}
-            onPress={() => openReviewDetail(item.id, index)}
-          />
-        )}
-        contentContainerStyle={styles.listContent}
-        refreshing={pullRefreshing}
-        onRefresh={() => {
-          pullRefreshSawFetchRef.current = false;
-          setPullRefreshing(true);
-          setSearchInputLoading(false);
-          setRefreshSeed(createSearchPresentationSeed());
-          void Haptics.selectionAsync();
-        }}
-        onEndReached={() => {
-          if (searchQuery.hasNextPage && !searchQuery.isFetchingNextPage) {
-            void searchQuery.fetchNextPage();
+          )}
+          contentContainerStyle={styles.listContent}
+          refreshing={refreshingCurrentScope}
+          onRefresh={() => {
+            pullRefreshSawFetchRef.current = false;
+            pullRefreshScopeKeyRef.current = scrollResetKey;
+            setPullRefreshing(true);
+            setSearchInputLoading(false);
+            setRefreshSeed(createSearchPresentationSeed());
+            void Haptics.selectionAsync();
+          }}
+          onEndReached={() => {
+            if (
+              !filterTransitioning &&
+              searchQuery.hasNextPage &&
+              !searchQuery.isFetchingNextPage
+            ) {
+              void searchQuery.fetchNextPage();
+            }
+          }}
+          onEndReachedThreshold={2.25}
+          scrollIndicatorInsets={{ bottom: 108 }}
+          style={styles.resultList}
+          ListEmptyComponent={
+            showGridSkeleton || (isFetching && !displayedData.length) ? (
+              <SearchReviewGridSkeleton />
+            ) : filterTransitioning ? null : isError ? (
+              <SearchStatePanel
+                title="검색 결과를 불러오지 못했어요"
+                body="잠시 후 다시 시도해주세요."
+                actionLabel="다시 시도"
+                onAction={() => {
+                  void refetch();
+                }}
+              />
+            ) : hasActiveSearch ? (
+              <SearchStatePanel
+                title={terminalFallbackAction ? "가까운 리뷰도 아직 없어요" : "검색 결과가 없어요"}
+                body={
+                  terminalFallbackAction
+                    ? `"${submittedQuery.trim()}"에 맞는 리뷰는 없지만 관련 카테고리를 둘러볼 수 있어요.`
+                    : submittedQuery.trim()
+                      ? `"${submittedQuery.trim()}"에 맞는 리뷰가 아직 없어요.`
+                      : "선택한 조건에 맞는 리뷰가 아직 없어요."
+                }
+                actionLabel={
+                  activeFilterCount
+                    ? "필터 초기화"
+                    : terminalFallbackAction?.categoryId
+                      ? terminalFallbackAction.label
+                      : undefined
+                }
+                onAction={
+                  activeFilterCount
+                    ? resetFilters
+                    : terminalFallbackAction?.categoryId
+                      ? openFallbackCategory
+                      : undefined
+                }
+              />
+            ) : (
+              <SearchStatePanel
+                title="추천 리뷰를 준비 중이에요"
+                body="잠시 후 다시 탐색해보세요."
+                actionLabel="필터 초기화"
+                onAction={resetFilters}
+              />
+            )
           }
-        }}
-        onEndReachedThreshold={2.25}
-        scrollIndicatorInsets={{ bottom: 108 }}
-        ListEmptyComponent={
-          showGridSkeleton || (isFetching && !displayedData.length) ? (
-            <SearchGridSkeleton count={12} />
-          ) : isError ? (
-            <SearchStatePanel
-              title="검색 결과를 불러오지 못했어요"
-              body="잠시 후 다시 시도해주세요."
-              actionLabel="다시 시도"
-              onAction={() => {
-                void refetch();
-              }}
-            />
-          ) : hasActiveSearch ? (
-            <SearchStatePanel
-              title={terminalFallbackAction ? "가까운 리뷰도 아직 없어요" : "검색 결과가 없어요"}
-              body={
-                terminalFallbackAction
-                  ? `"${submittedQuery.trim()}"에 맞는 리뷰는 없지만 관련 카테고리를 둘러볼 수 있어요.`
-                  : submittedQuery.trim()
-                    ? `"${submittedQuery.trim()}"에 맞는 리뷰가 아직 없어요.`
-                    : "선택한 조건에 맞는 리뷰가 아직 없어요."
-              }
-              actionLabel={
-                activeFilterCount
-                  ? "필터 초기화"
-                  : terminalFallbackAction?.categoryId
-                    ? terminalFallbackAction.label
-                    : undefined
-              }
-              onAction={
-                activeFilterCount
-                  ? resetFilters
-                  : terminalFallbackAction?.categoryId
-                    ? openFallbackCategory
-                    : undefined
-              }
-            />
-          ) : (
-            <SearchStatePanel
-              title="추천 리뷰를 준비 중이에요"
-              body="잠시 후 다시 탐색해보세요."
-              actionLabel="필터 초기화"
-              onAction={resetFilters}
-            />
-          )
-        }
-        ListFooterComponent={
-          displayedData.length ? (
-            <View style={styles.footerSpacer}>
-              {searchQuery.isFetchingNextPage ? (
-                <ActivityIndicator color={theme.semantic.color.primary} />
-              ) : null}
-            </View>
-          ) : null
-        }
-      />
+          ListFooterComponent={
+            !filterTransitioning && displayedData.length ? (
+              <View style={styles.footerSpacer}>
+                {searchQuery.isFetchingNextPage ? (
+                  <ActivityIndicator color={theme.semantic.color.primary} />
+                ) : null}
+              </View>
+            ) : null
+          }
+        />
+        {filterTransitioning && !showGridSkeleton ? (
+          <View
+            accessible
+            accessibilityLabel="검색 결과 불러오는 중"
+            accessibilityLiveRegion="polite"
+            accessibilityRole="progressbar"
+            pointerEvents="box-only"
+            style={[
+              styles.filterSkeletonOverlay,
+              { backgroundColor: theme.semantic.color.background }
+            ]}
+          >
+            <SearchReviewGridSkeleton />
+          </View>
+        ) : null}
+      </View>
 
       <KeyboardAwareBottomSheet
         visible={filtersOpen}
@@ -753,14 +817,17 @@ function SearchStatePanel({
   );
 }
 
-function SearchGridSkeleton({ count }: { count: number }) {
+function SearchReviewGridSkeleton() {
   return (
-    <View style={styles.skeletonGrid}>
-      {Array.from({ length: count }, (_, index) => (
-        <View key={index} style={styles.skeletonTile}>
-          <View style={styles.skeletonMedia}>
-            <Skeleton height="100%" radius={4} />
-          </View>
+    <View
+      accessible
+      accessibilityLabel="검색 결과 불러오는 중"
+      accessibilityRole="progressbar"
+      style={styles.reviewGridSkeleton}
+    >
+      {Array.from({ length: 15 }, (_, index) => (
+        <View key={index} style={styles.reviewGridSkeletonTile}>
+          <Skeleton height="100%" radius={4} />
         </View>
       ))}
     </View>
@@ -830,22 +897,23 @@ function routeQuery(value?: string | string[]) {
 }
 
 const styles = StyleSheet.create({
-  headerWrap: {
+  searchRow: {
+    alignItems: "center",
+    flexDirection: "row",
     gap: 10,
     paddingBottom: 10,
     paddingHorizontal: 10,
     paddingTop: 8
-  },
-  searchRow: {
-    alignItems: "center",
-    flexDirection: "row",
-    gap: 10
   },
   fallbackNotice: {
     borderRadius: 12,
     gap: 2,
     paddingHorizontal: 12,
     paddingVertical: 10
+  },
+  fallbackWrap: {
+    paddingBottom: 10,
+    paddingHorizontal: 10
   },
   categoryGrid: {
     flexDirection: "row",
@@ -859,6 +927,24 @@ const styles = StyleSheet.create({
   listContent: {
     paddingBottom: 112,
     paddingHorizontal: 2
+  },
+  resultList: {
+    flex: 1
+  },
+  resultStage: {
+    flex: 1
+  },
+  filterSkeletonOverlay: {
+    bottom: 0,
+    left: 0,
+    position: "absolute",
+    right: 0,
+    top: 0,
+    zIndex: 2
+  },
+  filterTransitionItem: {
+    flex: 1,
+    minWidth: 0
   },
   empty: {
     alignItems: "center",
@@ -923,19 +1009,16 @@ const styles = StyleSheet.create({
     minHeight: 44,
     paddingHorizontal: 12
   },
-  skeletonGrid: {
+  reviewGridSkeleton: {
     flexDirection: "row",
     flexWrap: "wrap",
-    paddingHorizontal: 2,
     paddingTop: 2
   },
-  skeletonTile: {
-    flexBasis: "31%",
-    flexGrow: 1,
-    margin: 1.5
-  },
-  skeletonMedia: {
+  reviewGridSkeletonTile: {
     aspectRatio: 3 / 4,
+    flexBasis: "32%",
+    flexGrow: 1,
+    margin: 1.5,
     overflow: "hidden"
   }
 });

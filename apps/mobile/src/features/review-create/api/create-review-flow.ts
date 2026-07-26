@@ -6,6 +6,7 @@ import type {
   Product,
   ProductOffer,
   ProductOfferResolveRequest,
+  PurchaseProofMediaUpload,
   ReviewCreateRequest,
   ReviewLink,
   ReviewLinkCreateRequest,
@@ -26,6 +27,9 @@ export interface DraftDirectPurchaseLink {
   yRatio: number;
   widthRatio: number;
   heightRatio: number;
+  /** Editor-only resize baselines; intentionally omitted from API payloads. */
+  editorInitialWidthRatio?: number;
+  editorInitialHeightRatio?: number;
   assetUri?: string;
   assetFile?: Blob | null;
   assetFileName?: string | null;
@@ -92,6 +96,7 @@ export interface DraftPurchaseProofInput {
 }
 
 type ReviewLinkInputMethod = "button" | "media_sticker" | "direct_url";
+const reviewImageMaxBytes = 10 * 1024 * 1024;
 
 export async function uploadReviewStickerImage(input: {
   uri: string;
@@ -225,28 +230,14 @@ export function resolveMerchantIdentity(input: {
 
 export async function attachReviewMedia(reviewId: string, media: DraftMediaInput) {
   const uploaded = await uploadReviewMedia(media);
-  const uploadedVariantsPayload =
-    uploaded.variantsPayload &&
-    typeof uploaded.variantsPayload === "object" &&
-    !Array.isArray(uploaded.variantsPayload)
-      ? uploaded.variantsPayload
-      : {};
+  const uploadAssetId = uploaded?.uploadAssetId?.trim();
+  if (!uploadAssetId) {
+    throw new Error("미디어 업로드 정보를 확인하지 못했어요. 다시 업로드해주세요.");
+  }
 
   const request: ReviewMediaCreateRequest = {
-    mediaType: media.mediaType,
-    storageKey: uploaded.storageKey,
-    thumbnailKey: uploaded.thumbnailKey ?? undefined,
-    variantsPayload: {
-      ...uploadedVariantsPayload,
-      playback: {
-        mutedByDefault: media.mediaType === "video" ? media.mutedByDefault !== false : true
-      }
-    },
-    width: uploaded.width ?? media.width ?? undefined,
-    height: uploaded.height ?? media.height ?? undefined,
-    durationMs: uploaded.durationMs ?? media.durationMs ?? undefined,
-    sortOrder: media.sortOrder ?? 0,
-    status: "ready"
+    uploadAssetId,
+    sortOrder: media.sortOrder ?? 0
   };
 
   return apiRequest<ReviewMedia>(`/reviews/${reviewId}/media`, {
@@ -262,12 +253,19 @@ async function uploadReviewMedia(media: DraftMediaInput) {
     file: media.file,
     fileName,
     mimeType: media.mimeType ?? defaultMediaMimeType(media.mediaType),
+    maxBytes: media.mediaType === "image" ? reviewImageMaxBytes : undefined,
     fields: {
       mediaType: media.mediaType,
       fileName,
       durationMs: positiveRoundedValue(media.durationMs),
       trimDurationMs: positiveRoundedValue(media.trimDurationMs),
-      trimStartMs: nonNegativeRoundedValue(media.trimStartMs)
+      trimStartMs: nonNegativeRoundedValue(media.trimStartMs),
+      mutedByDefault:
+        media.mediaType === "video"
+          ? media.mutedByDefault === false
+            ? "false"
+            : "true"
+          : undefined
     }
   });
 }
@@ -291,7 +289,7 @@ export async function attachPurchaseProof(reviewId: string, proof: DraftPurchase
 
 async function uploadPurchaseProofImage(proof: DraftPurchaseProofInput) {
   const fileName = proof.fileName ?? "purchase-receipt.jpg";
-  return uploadMultipartFile<ReviewMediaUpload>("/uploads/purchase-proofs", {
+  return uploadMultipartFile<PurchaseProofMediaUpload>("/uploads/purchase-proofs", {
     uri: proof.uri,
     file: proof.file,
     fileName,

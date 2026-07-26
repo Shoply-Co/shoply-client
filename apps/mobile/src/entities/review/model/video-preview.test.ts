@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { ReviewSummary } from "./types";
 import {
   resolveActiveReviewVideoIds,
+  resolveInitialMountedReviewVideoIds,
   resolveMountedReviewVideoIds,
   resolveReviewVideoPlaybackCommand,
+  resolveReviewVideoPlayerResidency,
   reviewVideoSourceUris,
+  REVIEW_VIDEO_EXIT_FRAME_RETENTION_MS,
   reviewTileVideoPreviewViewabilityConfig,
   reviewTileDatasetKeepsExistingPrefix,
   shouldMountReviewTileVideoPlayer,
@@ -82,6 +85,24 @@ describe("review tile autoplay viewability", () => {
 });
 
 describe("resolveMountedReviewVideoIds", () => {
+  it("mounts every native video in the first viewport before the initial viewability callback", () => {
+    const reviews = [
+      review("video-one", "video"),
+      review("image", "image"),
+      review("video-two", "video"),
+      review("outside-cohort", "video")
+    ];
+
+    expect([...resolveInitialMountedReviewVideoIds(reviews, 3, true)]).toEqual([
+      "video-one",
+      "video-two"
+    ]);
+  });
+
+  it("does not bootstrap native players while the surface is inactive", () => {
+    expect(resolveInitialMountedReviewVideoIds([review("video", "video")], 1, false).size).toBe(0);
+  });
+
   it("keeps all active videos mounted and prewarms only nearby native videos", () => {
     const reviews = [
       review("video-before", "video"),
@@ -172,6 +193,30 @@ describe("shouldMountReviewTileVideoPlayer", () => {
 
   it("stops retrying a failed player", () => {
     expect(shouldMountReviewTileVideoPlayer(true, true)).toBe(false);
+  });
+});
+
+describe("resolveReviewVideoPlayerResidency", () => {
+  it("mounts immediately on viewport entry without waiting for retained state", () => {
+    expect(resolveReviewVideoPlayerResidency(true, false)).toEqual({
+      shouldMount: true,
+      shouldScheduleRelease: false
+    });
+  });
+
+  it("keeps the native frame resident briefly after viewport exit", () => {
+    expect(resolveReviewVideoPlayerResidency(false, true)).toEqual({
+      shouldMount: true,
+      shouldScheduleRelease: true
+    });
+    expect(REVIEW_VIDEO_EXIT_FRAME_RETENTION_MS).toBe(200);
+  });
+
+  it("releases the player after the exit-frame retention expires", () => {
+    expect(resolveReviewVideoPlayerResidency(false, false)).toEqual({
+      shouldMount: false,
+      shouldScheduleRelease: false
+    });
   });
 });
 

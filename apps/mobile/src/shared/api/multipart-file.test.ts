@@ -28,7 +28,7 @@ vi.mock("expo-file-system", () => ({
 
     constructor(public uri: string) {
       this.exists = !uri.includes("missing");
-      this.size = this.exists ? 128 : 0;
+      this.size = this.exists ? (uri.includes("large") ? 11 * 1024 * 1024 : 128) : 0;
       mocks.files.push(this as (typeof mocks.files)[number]);
     }
   }
@@ -99,6 +99,27 @@ describe("appendMultipartFile", () => {
     expect(mocks.files).toHaveLength(0);
   });
 
+  it("retypes a generic browser Blob with the resolved review media MIME", async () => {
+    mocks.platform.OS = "web";
+    const { append, formData } = createFormDataStub();
+    const blob = new Blob(["video"], {
+      type: "application/octet-stream",
+      lastModified: Date.now()
+    });
+
+    await appendMultipartFile(formData, "file", {
+      uri: "blob:review-video",
+      file: blob,
+      fileName: "review-video.mp4",
+      mimeType: "video/mp4"
+    });
+
+    const uploadedBlob = append.mock.calls[0]?.[1] as Blob;
+    expect(uploadedBlob).not.toBe(blob);
+    expect(uploadedBlob.type).toBe("video/mp4");
+    expect(append).toHaveBeenCalledWith("file", uploadedBlob, "review-video.mp4");
+  });
+
   it("fails before the request when the native file is unreadable", async () => {
     const { append, formData } = createFormDataStub();
 
@@ -109,6 +130,35 @@ describe("appendMultipartFile", () => {
         mimeType: "image/jpeg"
       })
     ).rejects.toThrow("선택한 파일을 읽지 못했어요");
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it("fails before upload when a native file exceeds the configured limit", async () => {
+    await expect(
+      uploadMultipartFile("/uploads/review-media", {
+        uri: "file:///tmp/large-review.jpg",
+        fileName: "large-review.jpg",
+        mimeType: "image/jpeg",
+        maxBytes: 10 * 1024 * 1024
+      })
+    ).rejects.toThrow("10MB 이하");
+    expect(mocks.files[0]?.upload).not.toHaveBeenCalled();
+  });
+
+  it("fails before append when a browser file exceeds the configured limit", async () => {
+    mocks.platform.OS = "web";
+    const { append, formData } = createFormDataStub();
+    const blob = new Blob(["too-large"], { type: "image/jpeg", lastModified: Date.now() });
+
+    await expect(
+      appendMultipartFile(formData, "file", {
+        uri: "blob:large-review",
+        file: blob,
+        fileName: "large-review.jpg",
+        mimeType: "image/jpeg",
+        maxBytes: 4
+      })
+    ).rejects.toThrow("1MB 이하");
     expect(append).not.toHaveBeenCalled();
   });
 

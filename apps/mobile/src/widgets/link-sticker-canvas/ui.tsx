@@ -11,13 +11,11 @@ import Animated, {
   useSharedValue,
   withTiming
 } from "react-native-reanimated";
-import Svg, { Circle, G, Path, Polygon, Rect, Text as SvgText } from "react-native-svg";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import {
-  artworkLabelMetrics,
-  getStickerArtworkGeometry,
-  isShoplyStickerArtworkVariant,
-  ShoplyStickerArtwork,
+  getReviewButtonStickerDisplaySize,
+  isReviewStickerArtwork,
+  ReviewStickerArtwork,
   textStickerBackdropColor
 } from "@/entities/review";
 import {
@@ -26,6 +24,15 @@ import {
   reviewVideoClipStartSeconds
 } from "@/features/review-create";
 import { formatPlaybackTime } from "@/shared/lib/media";
+import { getStickerAccessibilityLabel } from "./model/sticker-accessibility";
+import {
+  getStickerInteractionGeometry,
+  getStickerResizeTargetOrigin,
+  getStickerResizeScaleRange,
+  nextStickerSize,
+  STICKER_RESIZE_TARGET_SIZE,
+  type StickerCanvasSize
+} from "./model/sticker-resize";
 
 type StickerArtworkVariant = Exclude<
   NonNullable<DraftDirectPurchaseLink["visualVariant"]>,
@@ -47,6 +54,7 @@ interface LinkStickerCanvasProps {
   mediaDurationMs?: number | null;
   videoClipStartMs?: number | null;
   videoMaxDurationSeconds?: number;
+  videoControlsBottomInset?: number;
   mediaTransform?: MediaCanvasTransform;
   mediaTransformEnabled?: boolean;
   fill?: boolean;
@@ -61,10 +69,7 @@ interface LinkStickerCanvasProps {
   onVideoPlaybackStopReady?: (stop: (() => void) | null) => void;
 }
 
-interface CanvasSize {
-  width: number;
-  height: number;
-}
+type CanvasSize = StickerCanvasSize;
 
 const mediaScaleRange = {
   min: 1,
@@ -73,6 +78,7 @@ const mediaScaleRange = {
 const mediaScaleSettleThreshold = 1.01;
 const mediaSwipeDistance = 48;
 const mediaSwipeVelocity = 520;
+const stickerResizeHandleVisualSize = 14;
 
 function clamp(value: number, min: number, max: number) {
   "worklet";
@@ -82,18 +88,18 @@ function clamp(value: number, min: number, max: number) {
 function ratio(value: number, basis: number) {
   "worklet";
   if (basis <= 0) return 0;
-  return Math.min(1, Math.max(0, Number((value / basis).toFixed(3))));
+  return Math.min(1, Math.max(0, Number((value / basis).toFixed(6))));
 }
 
 function signedRatio(value: number, basis: number) {
   "worklet";
   if (basis <= 0) return 0;
-  return Math.min(1, Math.max(-1, Number((value / basis).toFixed(3))));
+  return Math.min(1, Math.max(-1, Number((value / basis).toFixed(6))));
 }
 
 function rounded(value: number) {
   "worklet";
-  return Number(value.toFixed(3));
+  return Number(value.toFixed(6));
 }
 
 function stickerOriginFromCenter(centerRatio: number, canvasLength: number, stickerLength: number) {
@@ -135,6 +141,7 @@ export function LinkStickerCanvas({
   mediaDurationMs,
   videoClipStartMs,
   videoMaxDurationSeconds,
+  videoControlsBottomInset = 0,
   mediaTransform,
   mediaTransformEnabled = true,
   fill = false,
@@ -326,6 +333,7 @@ export function LinkStickerCanvas({
               initialDurationSeconds={Math.max(0, (mediaDurationMs ?? 0) / 1000)}
               initialClipStartSeconds={Math.max(0, (videoClipStartMs ?? 0) / 1000)}
               maxDurationSeconds={videoMaxDurationSeconds}
+              controlsBottomInset={videoControlsBottomInset}
               blockedMediaGesture={mediaPan}
               onDurationChange={onVideoDurationChange}
               onDimensionsChange={onVideoDimensionsChange}
@@ -379,6 +387,7 @@ function MediaSurface({
   initialDurationSeconds,
   initialClipStartSeconds,
   maxDurationSeconds,
+  controlsBottomInset,
   blockedMediaGesture,
   onDurationChange,
   onDimensionsChange,
@@ -391,6 +400,7 @@ function MediaSurface({
   initialDurationSeconds: number;
   initialClipStartSeconds: number;
   maxDurationSeconds?: number;
+  controlsBottomInset: number;
   blockedMediaGesture: GestureType;
   onDurationChange?: (durationSeconds: number) => void;
   onDimensionsChange?: (width: number, height: number) => void;
@@ -405,6 +415,7 @@ function MediaSurface({
         initialDurationSeconds={initialDurationSeconds}
         initialClipStartSeconds={initialClipStartSeconds}
         maxDurationSeconds={maxDurationSeconds}
+        controlsBottomInset={controlsBottomInset}
         blockedMediaGesture={blockedMediaGesture}
         onDurationChange={onDurationChange}
         onDimensionsChange={onDimensionsChange}
@@ -423,6 +434,7 @@ function VideoSurface({
   initialDurationSeconds,
   initialClipStartSeconds,
   maxDurationSeconds,
+  controlsBottomInset,
   blockedMediaGesture,
   onDurationChange,
   onDimensionsChange,
@@ -434,6 +446,7 @@ function VideoSurface({
   initialDurationSeconds: number;
   initialClipStartSeconds: number;
   maxDurationSeconds?: number;
+  controlsBottomInset: number;
   blockedMediaGesture: GestureType;
   onDurationChange?: (durationSeconds: number) => void;
   onDimensionsChange?: (width: number, height: number) => void;
@@ -599,6 +612,7 @@ function VideoSurface({
         sourceDuration={sourceDuration}
         clipStart={normalizedClipStart}
         clipDuration={clipDuration}
+        bottomInset={controlsBottomInset}
         blockedMediaGesture={blockedMediaGesture}
         onSelectStart={selectClipStart}
         onSelectionStart={startSelecting}
@@ -613,6 +627,7 @@ function EditorVideoClipSelector({
   sourceDuration,
   clipStart,
   clipDuration,
+  bottomInset,
   blockedMediaGesture,
   onSelectStart,
   onSelectionStart,
@@ -622,6 +637,7 @@ function EditorVideoClipSelector({
   sourceDuration: number;
   clipStart: number;
   clipDuration: number;
+  bottomInset: number;
   blockedMediaGesture: GestureType;
   onSelectStart: (startSeconds: number) => void;
   onSelectionStart: () => void;
@@ -662,7 +678,10 @@ function EditorVideoClipSelector({
   );
 
   return (
-    <View pointerEvents="box-none" style={styles.videoSeekOverlay}>
+    <View
+      pointerEvents="box-none"
+      style={[styles.videoSeekOverlay, { bottom: Math.max(10, bottomInset + 10) }]}
+    >
       <View style={styles.videoSeekMeta}>
         <ShoplyText variant="caption" style={styles.videoSeekLabel}>
           {formatPlaybackTime(clipStart)}–{formatPlaybackTime(clipEnd)} 선택
@@ -750,24 +769,27 @@ function DraggableSticker({
     sticker.stickerType === "uploaded_image" || sticker.stickerType === "uploaded_video";
   const isPresetSticker = (isAsset || isButton || isFloatingText) && !sticker.assetUri && !isEmoji;
   const isArtSticker =
-    !isFloatingText &&
     isPresetSticker &&
-    Boolean(sticker.visualVariant) &&
-    sticker.visualVariant !== "pill" &&
-    sticker.visualVariant !== "emoji";
+    isReviewStickerArtwork({
+      stickerType: sticker.stickerType,
+      visualVariant: sticker.visualVariant,
+      emoji: sticker.emoji
+    });
   const isTextSticker = isFloatingText && isPresetSticker && !isArtSticker;
   const isButtonSticker = isButton && isPresetSticker && !isArtSticker;
-  const supportsCornerResize =
-    !hasImageAsset && !isHotspot && !isEmoji && !isArtSticker && !isTextSticker;
+  // Text uses an explicit font-size editor and is authored into image media.
+  // Keep its box and font coupled through that supported path instead of free resizing.
+  const supportsCornerResize = !isHotspot && !isFloatingText;
   const showSecondaryLabel =
     !isHotspot && !sticker.assetUri && !isTextSticker && !isEmoji && !isArtSticker;
   const textStickerColor = sticker.textColor ?? "#FFFFFF";
   const stickerForegroundColor = isButtonSticker
     ? theme.semantic.color.textInverse
     : theme.component.sticker.buttonText;
-  const resizeHandleColor = hasImageAsset
-    ? theme.semantic.color.whiteStroke
-    : stickerForegroundColor;
+  const resizeHandleColor =
+    hasImageAsset || isArtSticker || isEmoji
+      ? theme.semantic.color.whiteStroke
+      : stickerForegroundColor;
   const stickerBackgroundColor =
     isArtSticker || isMedia || isEmoji || hasImageAsset
       ? "transparent"
@@ -795,45 +817,78 @@ function DraggableSticker({
         : isAsset
           ? ShoppingBag
           : Link;
+  const buttonDisplaySize = isButtonSticker
+    ? getReviewButtonStickerDisplaySize({
+        frameWidth: canvasSize.width,
+        frameHeight: canvasSize.height,
+        widthRatio: sticker.widthRatio,
+        heightRatio: sticker.heightRatio,
+        label: sticker.label
+      })
+    : null;
   const stickerWidth = isHotspot
     ? 42
-    : Math.max(1, canvasSize.width * sticker.widthRatio);
+    : (buttonDisplaySize?.width ?? Math.max(1, canvasSize.width * sticker.widthRatio));
   const stickerHeight = isHotspot
     ? 42
-    : Math.max(1, canvasSize.height * sticker.heightRatio);
-  const resizeCornerHitSize = Math.min(
-    24,
-    Math.max(14, Math.min(stickerWidth, stickerHeight) * 0.28)
+    : (buttonDisplaySize?.height ?? Math.max(1, canvasSize.height * sticker.heightRatio));
+  const textFontSize = stickerTextFontSize(
+    stickerHeight,
+    canvasSize.width,
+    sticker.textScale,
+    sticker.fontSizePx
   );
-  const textFontSize = stickerTextFontSize(stickerHeight, sticker.textScale, sticker.fontSizePx);
-  const emojiFontSize = Math.max(28, Math.min(stickerWidth, stickerHeight) * 0.82);
-  const minWidthRatio = 0.04;
-  const minHeightRatio = 0.04;
+  const emojiFontSize = Math.max(1, Math.min(stickerWidth, stickerHeight) * 0.82);
+  const buttonContentScale = isButtonSticker ? Math.min(1, stickerHeight / 44) : 1;
   const maxWidthRatio = isButtonSticker || isTextSticker ? 0.9 : 0.72;
   const maxHeightRatio = isTextSticker ? 0.34 : isButtonSticker ? 0.18 : 0.36;
   const resizeBounds = stickerResizeBounds(sticker, {
     maxWidthRatio,
     maxHeightRatio
   });
-  const minResizeScale = Math.max(
-    0.18,
-    minWidthRatio / Math.max(sticker.widthRatio, 0.001),
-    minHeightRatio / Math.max(sticker.heightRatio, 0.001)
-  );
-  const maxResizeScale = Math.max(
-    minResizeScale,
-    Math.min(
-      5.5,
-      resizeBounds.maxWidthRatio / Math.max(sticker.widthRatio, 0.001),
-      resizeBounds.maxHeightRatio / Math.max(sticker.heightRatio, 0.001)
-    )
-  );
+  const resizeScaleRange = getStickerResizeScaleRange({
+    currentWidthRatio: sticker.widthRatio,
+    currentHeightRatio: sticker.heightRatio,
+    initialWidthRatio: sticker.editorInitialWidthRatio ?? sticker.widthRatio,
+    initialHeightRatio: sticker.editorInitialHeightRatio ?? sticker.heightRatio,
+    maxWidthRatio: resizeBounds.maxWidthRatio,
+    maxHeightRatio: resizeBounds.maxHeightRatio
+  });
+  const minResizeScale = resizeScaleRange.minScale;
+  const maxResizeScale = resizeScaleRange.maxScale;
+  const resizeHandleVisible = selected && supportsCornerResize;
+  const stickerX = stickerOriginFromCenter(sticker.xRatio, canvasSize.width, stickerWidth);
+  const stickerY = stickerOriginFromCenter(sticker.yRatio, canvasSize.height, stickerHeight);
+  const interactionGeometry = getStickerInteractionGeometry({
+    canvasSize,
+    visualX: stickerX,
+    visualY: stickerY,
+    visualWidth: stickerWidth,
+    visualHeight: stickerHeight
+  });
+  const accessibilityLabel = getStickerAccessibilityLabel({
+    label: sticker.label,
+    emoji: sticker.emoji,
+    kind:
+      hasImageAsset || isMedia
+        ? "media"
+        : isArtSticker
+          ? "art"
+          : isFloatingText
+            ? "text"
+            : isHotspot
+              ? "hotspot"
+              : "link",
+    selected
+  });
+  const activateSticker = () => {
+    onSelectSticker(sticker.id);
+    if (isFloatingText && onEditSticker) onEditSticker(sticker.id);
+  };
   const maxX = Math.max(0, canvasSize.width - stickerWidth);
   const maxY = Math.max(0, canvasSize.height - stickerHeight);
-  const x = useSharedValue(stickerOriginFromCenter(sticker.xRatio, canvasSize.width, stickerWidth));
-  const y = useSharedValue(
-    stickerOriginFromCenter(sticker.yRatio, canvasSize.height, stickerHeight)
-  );
+  const x = useSharedValue(stickerX);
+  const y = useSharedValue(stickerY);
   const startX = useSharedValue(0);
   const startY = useSharedValue(0);
   const scale = useSharedValue(1);
@@ -866,87 +921,53 @@ function DraggableSticker({
 
   const panGesture = Gesture.Pan()
     .enabled(canvasSize.width > 0 && canvasSize.height > 0)
-    .hitSlop(18)
+    .maxPointers(1)
     .shouldCancelWhenOutside(false)
-    .onBegin((event) => {
-      resizing.value =
-        selected &&
-        supportsCornerResize &&
-        event.x >= Math.max(0, stickerWidth - resizeCornerHitSize) &&
-        event.y >= Math.max(0, stickerHeight - resizeCornerHitSize);
-      runOnJS(onSelectSticker)(sticker.id);
-    })
-    .onStart(() => {
+    .onBegin(() => {
       startX.value = x.value;
       startY.value = y.value;
+      runOnJS(onSelectSticker)(sticker.id);
     })
     .onUpdate((event) => {
-      if (resizing.value) {
-        const resizeBasis = Math.max(1, Math.max(stickerWidth, stickerHeight));
-        resizeScale.value = clamp(
-          1 + (event.translationX + event.translationY) / resizeBasis,
-          minResizeScale,
-          maxResizeScale
-        );
-        return;
-      }
       x.value = clamp(startX.value + event.translationX, 0, maxX);
       y.value = clamp(startY.value + event.translationY, 0, maxY);
     })
-    .onEnd(() => {
+    .onEnd((_event, success) => {
+      if (!success) return;
       if (!onChangeSticker || canvasSize.width <= 0 || canvasSize.height <= 0) return;
-      if (resizing.value) {
-        const nextSize = nextStickerSize({
-          sticker,
-          canvasSize,
-          resizeScale: resizeScale.value,
-          minWidthRatio,
-          minHeightRatio,
-          maxWidthRatio: resizeBounds.maxWidthRatio,
-          maxHeightRatio: resizeBounds.maxHeightRatio,
-          currentX: x.value,
-          currentY: y.value,
-          currentWidth: stickerWidth,
-          currentHeight: stickerHeight
-        });
-        x.value = nextSize.x;
-        y.value = nextSize.y;
-        runOnJS(onChangeSticker)(sticker.id, {
-          xRatio: stickerCenterRatio(nextSize.x, nextSize.width, canvasSize.width),
-          yRatio: stickerCenterRatio(nextSize.y, nextSize.height, canvasSize.height),
-          widthRatio: ratio(nextSize.widthRatio, 1),
-          heightRatio: ratio(nextSize.heightRatio, 1)
-        });
-        resizing.value = false;
-        resizeScale.value = 1;
-        return;
-      }
       runOnJS(onChangeSticker)(sticker.id, {
         xRatio: stickerCenterRatio(x.value, stickerWidth, canvasSize.width),
         yRatio: stickerCenterRatio(y.value, stickerHeight, canvasSize.height)
       });
     })
-    .onFinalize(() => {
-      resizing.value = false;
+    .onFinalize((_event, success) => {
+      if (!success) {
+        x.value = startX.value;
+        y.value = startY.value;
+        if (!resizing.value) resizeScale.value = 1;
+      }
     });
 
   const pinchGesture = Gesture.Pinch()
-    .enabled(!isHotspot && canvasSize.width > 0 && canvasSize.height > 0)
-    .hitSlop(12)
+    .enabled(supportsCornerResize && canvasSize.width > 0 && canvasSize.height > 0)
     .onBegin(() => {
+      resizing.value = true;
+      resizeScale.value = 1;
       runOnJS(onSelectSticker)(sticker.id);
     })
     .onUpdate((event) => {
       resizeScale.value = clamp(event.scale, minResizeScale, maxResizeScale);
     })
-    .onEnd(() => {
+    .onEnd((_event, success) => {
+      if (!success) return;
       if (!onChangeSticker || canvasSize.width <= 0 || canvasSize.height <= 0) return;
       const nextSize = nextStickerSize({
-        sticker,
         canvasSize,
         resizeScale: resizeScale.value,
-        minWidthRatio,
-        minHeightRatio,
+        currentWidthRatio: sticker.widthRatio,
+        currentHeightRatio: sticker.heightRatio,
+        minWidthRatio: resizeScaleRange.minWidthRatio,
+        minHeightRatio: resizeScaleRange.minHeightRatio,
         maxWidthRatio: resizeBounds.maxWidthRatio,
         maxHeightRatio: resizeBounds.maxHeightRatio,
         currentX: x.value,
@@ -962,296 +983,316 @@ function DraggableSticker({
         widthRatio: ratio(nextSize.widthRatio, 1),
         heightRatio: ratio(nextSize.heightRatio, 1)
       });
+    })
+    .onFinalize(() => {
       resizeScale.value = 1;
+      resizing.value = false;
+    });
+
+  const handleResizeGesture = Gesture.Pan()
+    .enabled(resizeHandleVisible && canvasSize.width > 0 && canvasSize.height > 0)
+    .maxPointers(1)
+    .shouldCancelWhenOutside(false)
+    .blocksExternalGesture(pinchGesture)
+    .onBegin(() => {
+      resizing.value = true;
+      resizeScale.value = 1;
+      runOnJS(onSelectSticker)(sticker.id);
+    })
+    .onUpdate((event) => {
+      const resizeBasis = Math.max(1, Math.max(stickerWidth, stickerHeight));
+      resizeScale.value = clamp(
+        1 + (event.translationX + event.translationY) / resizeBasis,
+        minResizeScale,
+        maxResizeScale
+      );
+    })
+    .onEnd((_event, success) => {
+      if (!success) return;
+      if (!onChangeSticker || canvasSize.width <= 0 || canvasSize.height <= 0) return;
+      const nextSize = nextStickerSize({
+        canvasSize,
+        resizeScale: resizeScale.value,
+        currentWidthRatio: sticker.widthRatio,
+        currentHeightRatio: sticker.heightRatio,
+        minWidthRatio: resizeScaleRange.minWidthRatio,
+        minHeightRatio: resizeScaleRange.minHeightRatio,
+        maxWidthRatio: resizeBounds.maxWidthRatio,
+        maxHeightRatio: resizeBounds.maxHeightRatio,
+        currentX: x.value,
+        currentY: y.value,
+        currentWidth: stickerWidth,
+        currentHeight: stickerHeight
+      });
+      x.value = nextSize.x;
+      y.value = nextSize.y;
+      runOnJS(onChangeSticker)(sticker.id, {
+        xRatio: stickerCenterRatio(nextSize.x, nextSize.width, canvasSize.width),
+        yRatio: stickerCenterRatio(nextSize.y, nextSize.height, canvasSize.height),
+        widthRatio: ratio(nextSize.widthRatio, 1),
+        heightRatio: ratio(nextSize.heightRatio, 1)
+      });
+    })
+    .onFinalize(() => {
+      resizeScale.value = 1;
+      resizing.value = false;
     });
 
   const tapGesture = Gesture.Tap()
     .maxDistance(8)
-    .onEnd(() => {
+    .onEnd((_event, success) => {
+      if (!success) return;
       runOnJS(onSelectSticker)(sticker.id);
-      if (isTextSticker && onEditSticker) {
+      if (isFloatingText && onEditSticker) {
         runOnJS(onEditSticker)(sticker.id);
       }
     });
 
-  const gesture = Gesture.Simultaneous(panGesture, pinchGesture, tapGesture);
+  const gesture = Gesture.Race(pinchGesture, panGesture, tapGesture);
 
-  const animatedStyle = useAnimatedStyle(() => ({
+  const interactionAnimatedStyle = useAnimatedStyle(() => ({
     transform: [
-      { translateX: x.value },
-      { translateY: y.value },
-      { scale: scale.value * resizeScale.value * entryScale.value }
+      { translateX: x.value - interactionGeometry.visualOffsetX },
+      { translateY: y.value - interactionGeometry.visualOffsetY }
     ],
     opacity: entryOpacity.value
   }));
+  const visualAnimatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value * resizeScale.value * entryScale.value }]
+  }));
+  const resizeHandleTargetAnimatedStyle = useAnimatedStyle(() => {
+    const cornerX = x.value + stickerWidth / 2 + (stickerWidth * resizeScale.value) / 2;
+    const cornerY = y.value + stickerHeight / 2 + (stickerHeight * resizeScale.value) / 2;
+    const target = getStickerResizeTargetOrigin({
+      canvasSize,
+      cornerX,
+      cornerY,
+      targetWidth: interactionGeometry.resizeTargetWidth,
+      targetHeight: interactionGeometry.resizeTargetHeight
+    });
+
+    return {
+      opacity: entryOpacity.value,
+      transform: [{ translateX: target.x }, { translateY: target.y }]
+    };
+  });
+  const resizeHandleGlyphAnimatedStyle = useAnimatedStyle(() => {
+    const cornerX = x.value + stickerWidth / 2 + (stickerWidth * resizeScale.value) / 2;
+    const cornerY = y.value + stickerHeight / 2 + (stickerHeight * resizeScale.value) / 2;
+    const target = getStickerResizeTargetOrigin({
+      canvasSize,
+      cornerX,
+      cornerY,
+      targetWidth: interactionGeometry.resizeTargetWidth,
+      targetHeight: interactionGeometry.resizeTargetHeight
+    });
+
+    return {
+      transform: [
+        {
+          translateX: clamp(
+            cornerX - target.x - stickerResizeHandleVisualSize,
+            0,
+            Math.max(0, interactionGeometry.resizeTargetWidth - stickerResizeHandleVisualSize)
+          )
+        },
+        {
+          translateY: clamp(
+            cornerY - target.y - stickerResizeHandleVisualSize,
+            0,
+            Math.max(0, interactionGeometry.resizeTargetHeight - stickerResizeHandleVisualSize)
+          )
+        }
+      ]
+    };
+  });
 
   return (
-    <GestureDetector gesture={gesture}>
-      <Animated.View
-        accessibilityRole="button"
-        accessibilityLabel={`${sticker.label} 스티커`}
-        style={[
-          styles.sticker,
-          isHotspot ? styles.hotspotSticker : null,
-          isMedia ? styles.mediaSticker : null,
-          hasImageAsset ? styles.imageAssetSticker : null,
-          hasImageAsset ? styles.imageAssetStickerClean : null,
-          isTextSticker ? styles.textSticker : null,
-          isEmoji ? styles.emojiSticker : null,
-          isArtSticker ? styles.artSticker : null,
-          {
-            width: stickerWidth,
-            height: stickerHeight,
-            backgroundColor: stickerBackgroundColor,
-            borderColor: stickerBorderColor
-          },
-          selected ? theme.semantic.shadow.subtle : null,
-          animatedStyle
-        ]}
-      >
-        {sticker.assetUri ? (
-          <>
-            <Image
-              source={{ uri: sticker.assetUri }}
-              style={styles.imageAsset}
-              contentFit="contain"
-            />
-            {sticker.label.trim() ? (
-              <View pointerEvents="none" style={styles.stickerLabelOverlay}>
-                <ShoplyText
-                  variant="labelMd"
-                  adjustsFontSizeToFit
-                  minimumFontScale={0.56}
-                  numberOfLines={1}
-                  style={styles.imageAssetLabel}
-                >
-                  {sticker.label.trim()}
-                </ShoplyText>
-              </View>
-            ) : null}
-          </>
-        ) : (
-          <View
+    <>
+      <GestureDetector gesture={gesture}>
+        <Animated.View
+          accessible
+          accessibilityActions={[
+            {
+              name: "activate",
+              label: isFloatingText ? "텍스트 편집" : "스티커 선택"
+            }
+          ]}
+          accessibilityHint={
+            isFloatingText
+              ? "두 번 탭해 텍스트를 편집하거나 한 손가락으로 이동할 수 있어요."
+              : supportsCornerResize
+                ? "두 번 탭해 선택하고, 한 손가락으로 이동하거나 두 손가락으로 크기를 조절할 수 있어요."
+                : "두 번 탭해 선택하거나 한 손가락으로 이동할 수 있어요."
+          }
+          accessibilityLabel={accessibilityLabel}
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          onAccessibilityAction={(event) => {
+            if (event.nativeEvent.actionName === "activate") activateSticker();
+          }}
+          onAccessibilityTap={activateSticker}
+          style={[
+            styles.stickerInteractionTarget,
+            {
+              width: interactionGeometry.width,
+              height: interactionGeometry.height,
+              zIndex: selected ? 2 : 1
+            },
+            interactionAnimatedStyle
+          ]}
+        >
+          <Animated.View
             pointerEvents="none"
             style={[
-              styles.stickerContent,
-              isTextSticker ? styles.textStickerContent : null,
-              isArtSticker ? styles.artStickerContentFrame : null,
-              isEmoji ? styles.emojiStickerContent : null
+              styles.sticker,
+              isHotspot ? styles.hotspotSticker : null,
+              isMedia ? styles.mediaSticker : null,
+              hasImageAsset ? styles.imageAssetSticker : null,
+              hasImageAsset ? styles.imageAssetStickerClean : null,
+              isTextSticker ? styles.textSticker : null,
+              isEmoji ? styles.emojiSticker : null,
+              isArtSticker ? styles.artSticker : null,
+              {
+                left: interactionGeometry.visualOffsetX,
+                top: interactionGeometry.visualOffsetY,
+                width: stickerWidth,
+                height: stickerHeight,
+                backgroundColor: stickerBackgroundColor,
+                borderColor: stickerBorderColor
+              },
+              selected ? theme.semantic.shadow.subtle : null,
+              visualAnimatedStyle
             ]}
           >
-            {isEmoji ? (
-              <ShoplyText
-                variant="titleLg"
-                numberOfLines={1}
-                style={{ fontSize: emojiFontSize, lineHeight: emojiFontSize * 1.08 }}
-              >
-                {sticker.emoji ?? sticker.label}
-              </ShoplyText>
-            ) : isArtSticker ? (
-              <StickerArtwork
-                variant={(sticker.visualVariant ?? "burst") as StickerArtworkVariant}
-                label={sticker.label}
-              />
-            ) : isTextSticker ? (
-              <ShoplyText
-                variant="titleMd"
-                ellipsizeMode="tail"
-                style={[
-                  styles.textStickerLabel,
-                  {
-                    color: textStickerColor,
-                    fontSize: textFontSize,
-                    lineHeight: textFontSize * 1.12
-                  }
-                ]}
-                numberOfLines={1}
-              >
-                {sticker.label}
-              </ShoplyText>
+            {sticker.assetUri ? (
+              <>
+                <Image
+                  source={{ uri: sticker.assetUri }}
+                  style={styles.imageAsset}
+                  contentFit="contain"
+                />
+                {sticker.label.trim() ? (
+                  <View pointerEvents="none" style={styles.stickerLabelOverlay}>
+                    <ShoplyText
+                      variant="labelMd"
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.56}
+                      numberOfLines={1}
+                      style={styles.imageAssetLabel}
+                    >
+                      {sticker.label.trim()}
+                    </ShoplyText>
+                  </View>
+                ) : null}
+              </>
             ) : (
-              <StickerIcon size={16} color={stickerForegroundColor} />
-            )}
-            {showSecondaryLabel ? (
-              <ShoplyText
-                variant="labelMd"
-                style={[styles.stickerInlineLabel, { color: stickerForegroundColor }]}
-                numberOfLines={1}
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.stickerContent,
+                  isButtonSticker
+                    ? {
+                        gap: 7 * buttonContentScale,
+                        paddingHorizontal: 8 * buttonContentScale
+                      }
+                    : null,
+                  isTextSticker ? styles.textStickerContent : null,
+                  isArtSticker ? styles.artStickerContentFrame : null,
+                  isEmoji ? styles.emojiStickerContent : null
+                ]}
               >
-                {sticker.label}
-              </ShoplyText>
-            ) : null}
-          </View>
-        )}
-        {selected && supportsCornerResize ? (
-          <View style={styles.resizeHandleTarget}>
-            <View style={[styles.resizeHandle, { borderColor: resizeHandleColor }]} />
-          </View>
-        ) : null}
-      </Animated.View>
-    </GestureDetector>
+                {isEmoji ? (
+                  <ShoplyText
+                    variant="titleLg"
+                    numberOfLines={1}
+                    style={{ fontSize: emojiFontSize, lineHeight: emojiFontSize * 1.08 }}
+                  >
+                    {sticker.emoji ?? sticker.label}
+                  </ShoplyText>
+                ) : isArtSticker ? (
+                  <ReviewStickerArtwork
+                    variant={(sticker.visualVariant ?? "burst") as StickerArtworkVariant}
+                    label={sticker.label}
+                  />
+                ) : isTextSticker ? (
+                  <ShoplyText
+                    variant="titleMd"
+                    ellipsizeMode="tail"
+                    style={[
+                      styles.textStickerLabel,
+                      {
+                        color: textStickerColor,
+                        fontSize: textFontSize,
+                        lineHeight: textFontSize * 1.12
+                      }
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {sticker.label}
+                  </ShoplyText>
+                ) : (
+                  <StickerIcon size={16 * buttonContentScale} color={stickerForegroundColor} />
+                )}
+                {showSecondaryLabel ? (
+                  <ShoplyText
+                    variant="labelMd"
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.4}
+                    style={[
+                      styles.stickerInlineLabel,
+                      {
+                        color: stickerForegroundColor,
+                        fontSize: 14 * buttonContentScale,
+                        lineHeight: 20 * buttonContentScale
+                      }
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {sticker.label}
+                  </ShoplyText>
+                ) : null}
+              </View>
+            )}
+          </Animated.View>
+        </Animated.View>
+      </GestureDetector>
+      {resizeHandleVisible ? (
+        <GestureDetector gesture={handleResizeGesture}>
+          <Animated.View
+            accessible={false}
+            style={[
+              styles.resizeHandleTarget,
+              {
+                height: interactionGeometry.resizeTargetHeight,
+                width: interactionGeometry.resizeTargetWidth
+              },
+              resizeHandleTargetAnimatedStyle
+            ]}
+          >
+            <Animated.View
+              style={[
+                styles.resizeHandle,
+                { borderColor: resizeHandleColor },
+                resizeHandleGlyphAnimatedStyle
+              ]}
+            />
+          </Animated.View>
+        </GestureDetector>
+      ) : null}
+    </>
   );
 }
 
-function StickerArtwork({ variant, label }: { variant: StickerArtworkVariant; label: string }) {
-  if (isShoplyStickerArtworkVariant(variant)) {
-    return <ShoplyStickerArtwork variant={variant} label={label} />;
-  }
-
-  const geometry = getStickerArtworkGeometry(variant);
-  const textColor = variant === "chrome" ? "#080B12" : "#FFFFFF";
-  const labelBackground =
-    variant === "chrome" ? "rgba(255, 255, 255, 0.72)" : "rgba(5, 5, 7, 0.44)";
-
-  return (
-    <View style={styles.artStickerContent}>
-      <Svg width="100%" height="100%" viewBox={geometry.viewBox} style={StyleSheet.absoluteFill}>
-        {variant === "spark" ? (
-          <Polygon
-            points="70,5 82,31 111,25 91,47 109,73 78,61 55,84 56,54 27,40 57,34"
-            fill="#FFD84D"
-            stroke="#16171C"
-            strokeWidth="6"
-            strokeLinejoin="round"
-          />
-        ) : variant === "cart" ? (
-          <G>
-            <Circle cx="70" cy="46" r="39" fill="#FFFFFF" />
-            <Circle cx="74" cy="50" r="33" fill="#0B0B0F" opacity="0.3" />
-            <Circle cx="68" cy="43" r="32" fill="#F8FAFC" />
-            <Circle cx="68" cy="43" r="26" fill="#FDE047" />
-            <Path
-              d="M50 33h7l4 19h23l6-14H62"
-              stroke="#101318"
-              strokeWidth="7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              fill="none"
-            />
-            <Circle cx="65" cy="62" r="4.5" fill="#101318" />
-            <Circle cx="82" cy="62" r="4.5" fill="#101318" />
-            <Path d="M46 22c14-10 34-9 46 2" stroke="#FFFFFF" strokeWidth="5" opacity="0.72" />
-          </G>
-        ) : variant === "arrow" ? (
-          <G>
-            <Path d="M12 39 39 16h47l19 14 15 14-28 30H39L12 58Z" fill="#FFFFFF" />
-            <Path d="M20 43 43 22h39l30 22-29 25H43L20 55Z" fill="#0B0B0F" />
-            <Path d="M16 37 43 17h37l33 25-32 28H42L16 53Z" fill="#0F7BFF" />
-            <Circle cx="41" cy="45" r="9" fill="#FFFFFF" />
-            <Circle cx="41" cy="45" r="5" fill="#0B0B0F" />
-            <Path d="M25 49c-20 13-12 25 14 4" stroke="#0B0B0F" strokeWidth="6" fill="none" />
-            <Path d="M25 49c-13 10-7 16 9 5" stroke="#FFFFFF" strokeWidth="3" fill="none" />
-          </G>
-        ) : variant === "bag" ? (
-          <G>
-            <Path
-              d="M24 27c0-8 7-14 15-14h60c8 0 15 6 15 14v42c0 8-7 14-15 14H39c-8 0-15-6-15-14V27Z"
-              fill="#FFFFFF"
-            />
-            <Path d="M38 27h68l8 47H29l9-47Z" fill="#0B0B0F" opacity="0.3" />
-            <Path d="M34 25h57l-4 50H27l7-50Z" fill="#55E2B2" />
-            <Path d="M88 25h19l9 48H86l2-48Z" fill="#7C3AED" />
-            <Path d="M52 32c0-17 34-17 34 0" stroke="#0B0B0F" strokeWidth="7" fill="none" />
-            <Path d="M43 31h42" stroke="#A7F3D0" strokeWidth="4" opacity="0.8" />
-          </G>
-        ) : variant === "chrome" ? (
-          <G>
-            <Rect x="12" y="20" width="116" height="52" rx="26" fill="#FFFFFF" />
-            <Rect x="20" y="25" width="100" height="42" rx="21" fill="#0B0B0F" opacity="0.2" />
-            <Rect x="18" y="22" width="100" height="42" rx="21" fill="#F8FAFC" />
-            <Path d="M22 52c17-18 48-26 90-23" stroke="#B9C4FF" strokeWidth="12" opacity="0.8" />
-            <Path d="M28 34c26 6 48 4 78-3" stroke="#111827" strokeWidth="4" opacity="0.18" />
-          </G>
-        ) : variant === "ribbon" ? (
-          <G>
-            <Path d="M17 25h94l12 21-12 21H17l14-21Z" fill="#FFFFFF" />
-            <Path d="M25 29h81l10 17-10 17H25l12-17Z" fill="#14B8A6" />
-            <Path d="M35 36h58" stroke="#9FFFE6" strokeWidth="4" opacity="0.7" />
-          </G>
-        ) : variant === "badge" ? (
-          <G>
-            <Circle cx="70" cy="46" r="38" fill="#FFFFFF" />
-            <Circle cx="70" cy="46" r="31" fill="#111827" />
-            <Path d="M70 16 80 36l22 3-16 16 4 22-20-10-20 10 4-22-16-16 22-3Z" fill="#F97316" />
-          </G>
-        ) : variant === "pointer" ? (
-          <G>
-            <Path d="M18 23h72c12 0 22 10 22 22s-10 22-22 22H18l22-22Z" fill="#FFFFFF" />
-            <Path d="M28 29h58c9 0 17 7 17 16S95 61 86 61H28l18-16Z" fill="#8B5CF6" />
-            <Circle cx="87" cy="45" r="8" fill="#FFFFFF" opacity="0.82" />
-          </G>
-        ) : (
-          <G>
-            <Polygon
-              points="70,6 83,25 105,15 111,37 132,43 113,58 119,80 94,75 77,88 64,68 40,82 42,58 12,53 36,37 29,18 55,25"
-              fill="#FFFFFF"
-            />
-            <Polygon
-              points="70,12 82,29 100,22 105,40 124,46 107,58 112,75 91,70 77,82 65,63 45,75 47,56 20,51 42,38 36,23 57,30"
-              fill="#0B0B0F"
-              opacity="0.32"
-            />
-            <Polygon
-              points="69,10 81,28 100,20 105,40 124,45 107,58 112,76 90,71 77,84 64,64 43,77 45,57 17,51 41,37 35,20 57,29"
-              fill="#FF5F57"
-            />
-            <Path d="M112 26 127 18" stroke="#FDE047" strokeWidth="7" strokeLinecap="round" />
-            <Path d="M22 68 9 80" stroke="#FDE047" strokeWidth="7" strokeLinecap="round" />
-            <Path d="M119 66 132 76" stroke="#8B5CF6" strokeWidth="7" strokeLinecap="round" />
-          </G>
-        )}
-        {variant === "spark" ? null : (
-          <SvgArtworkLabel
-            label={label}
-            backgroundColor={labelBackground}
-            textColor={textColor}
-            maxWidth={geometry.labelMaxWidth}
-          />
-        )}
-      </Svg>
-    </View>
-  );
-}
-
-function SvgArtworkLabel({
-  label,
-  backgroundColor,
-  textColor,
-  maxWidth
-}: {
-  label: string;
-  backgroundColor: string;
-  textColor: string;
-  maxWidth: number;
-}) {
-  const metrics = artworkLabelMetrics(label, 13.5, maxWidth);
-
-  return (
-    <G pointerEvents="none">
-      <Rect
-        x={(140 - metrics.width) / 2}
-        y={35}
-        width={metrics.width}
-        height={22}
-        rx={11}
-        fill={backgroundColor}
-      />
-      <SvgText
-        x={70}
-        y={46 + metrics.fontSize * 0.36}
-        fill={textColor}
-        fontSize={metrics.fontSize}
-        fontWeight="800"
-        textAnchor="middle"
-      >
-        {metrics.text}
-      </SvgText>
-    </G>
-  );
-}
-
-function stickerTextFontSize(stickerHeight: number, textScale = 1, fontSizePx?: number) {
-  return Math.max(18, Math.min(72, fontSizePx ?? stickerHeight * 0.58 * textScale));
+function stickerTextFontSize(
+  stickerHeight: number,
+  canvasWidth: number,
+  textScale = 1,
+  fontSizePx?: number
+) {
+  const canonicalScale = Math.max(0.01, canvasWidth / 360);
+  const requested = fontSizePx ? fontSizePx * canonicalScale : stickerHeight * 0.58 * textScale;
+  return Math.max(18 * canonicalScale, Math.min(72 * canonicalScale, requested));
 }
 
 function stickerResizeBounds(
@@ -1276,51 +1317,6 @@ function stickerResizeBounds(
     return { maxWidthRatio: 0.86, maxHeightRatio: 0.52 };
   }
   return fallback;
-}
-
-function nextStickerSize({
-  sticker,
-  canvasSize,
-  resizeScale,
-  minWidthRatio,
-  minHeightRatio,
-  maxWidthRatio,
-  maxHeightRatio,
-  currentX,
-  currentY,
-  currentWidth,
-  currentHeight
-}: {
-  sticker: DraftDirectPurchaseLink;
-  canvasSize: CanvasSize;
-  resizeScale: number;
-  minWidthRatio: number;
-  minHeightRatio: number;
-  maxWidthRatio: number;
-  maxHeightRatio: number;
-  currentX: number;
-  currentY: number;
-  currentWidth: number;
-  currentHeight: number;
-}) {
-  "worklet";
-  const widthRatio = clamp(sticker.widthRatio * resizeScale, minWidthRatio, maxWidthRatio);
-  const heightRatio = clamp(sticker.heightRatio * resizeScale, minHeightRatio, maxHeightRatio);
-  const nextWidth = widthRatio * canvasSize.width;
-  const nextHeight = heightRatio * canvasSize.height;
-  const centerX = currentX + currentWidth / 2;
-  const centerY = currentY + currentHeight / 2;
-  const maxX = Math.max(0, canvasSize.width - nextWidth);
-  const maxY = Math.max(0, canvasSize.height - nextHeight);
-
-  return {
-    x: clamp(centerX - nextWidth / 2, 0, maxX),
-    y: clamp(centerY - nextHeight / 2, 0, maxY),
-    width: nextWidth,
-    height: nextHeight,
-    widthRatio,
-    heightRatio
-  };
 }
 
 const styles = StyleSheet.create({
@@ -1369,6 +1365,12 @@ const styles = StyleSheet.create({
     position: "absolute",
     right: 22,
     top: 34
+  },
+  stickerInteractionTarget: {
+    left: 0,
+    overflow: "visible",
+    position: "absolute",
+    top: 0
   },
   sticker: {
     alignItems: "center",
@@ -1475,12 +1477,6 @@ const styles = StyleSheet.create({
   emojiStickerContent: {
     paddingHorizontal: 0
   },
-  artStickerContent: {
-    alignItems: "center",
-    flex: 1,
-    justifyContent: "center",
-    overflow: "visible"
-  },
   stickerLabelOverlay: {
     alignItems: "center",
     bottom: 0,
@@ -1495,23 +1491,23 @@ const styles = StyleSheet.create({
   resizeHandle: {
     backgroundColor: "transparent",
     borderBottomWidth: 2,
-    borderRightWidth: 2,
     borderBottomRightRadius: 3,
-    height: 11,
-    width: 11
+    borderRightWidth: 2,
+    height: stickerResizeHandleVisualSize,
+    left: 0,
+    position: "absolute",
+    top: 0,
+    width: stickerResizeHandleVisualSize
   },
   resizeHandleTarget: {
-    alignItems: "flex-end",
-    bottom: 0,
-    height: 30,
-    justifyContent: "flex-end",
-    padding: 5,
+    height: STICKER_RESIZE_TARGET_SIZE,
+    left: 0,
     position: "absolute",
-    right: 0,
-    width: 30
+    top: 0,
+    width: STICKER_RESIZE_TARGET_SIZE,
+    zIndex: 3
   },
   videoSeekOverlay: {
-    bottom: 10,
     left: 12,
     position: "absolute",
     right: 12,

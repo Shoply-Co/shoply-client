@@ -1,27 +1,13 @@
 import { describe, expect, it } from "vitest";
-import {
-  prepareReviewMediaSequentially,
-  ReviewMediaPreparationCancelledError
-} from "./media-upload-preparation";
+import { prepareReviewMediaForDirectUpload } from "./media-upload-preparation";
 
 describe("review media upload preparation", () => {
-  it("keeps capture work sequential so one shared capture ref is never used concurrently", async () => {
-    let inFlight = 0;
-    let maxInFlight = 0;
-
-    const result = await prepareReviewMediaSequentially(
+  it("maps selected media directly without asynchronous capture work", () => {
+    const result = prepareReviewMediaForDirectUpload(
       ["first", "second", "third"],
-      async (media, index) => {
-        inFlight += 1;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        await Promise.resolve();
-        inFlight -= 1;
-        return `${index}:${media}`;
-      },
-      () => true
+      (media, index) => `${index}:${media}`
     );
 
-    expect(maxInFlight).toBe(1);
     expect(result.map(({ uploadMedia }) => uploadMedia)).toEqual([
       "0:first",
       "1:second",
@@ -29,21 +15,24 @@ describe("review media upload preparation", () => {
     ]);
   });
 
-  it("stops after the active preparation when the create session is cancelled", async () => {
-    let current = true;
-    let preparedCount = 0;
+  it("keeps the original media object paired with its upload input", () => {
+    const media = [{ uri: "file:///photo.jpg", width: 3024, height: 4032 }];
 
-    await expect(
-      prepareReviewMediaSequentially(
-        ["first", "second"],
-        async () => {
-          preparedCount += 1;
-          current = false;
-          return "prepared";
-        },
-        () => current
-      )
-    ).rejects.toBeInstanceOf(ReviewMediaPreparationCancelledError);
-    expect(preparedCount).toBe(1);
+    expect(
+      prepareReviewMediaForDirectUpload(media, (item) => ({
+        uri: item.uri,
+        width: item.width,
+        height: item.height
+      }))
+    ).toEqual([
+      {
+        mediaItem: media[0],
+        uploadMedia: {
+          uri: "file:///photo.jpg",
+          width: 3024,
+          height: 4032
+        }
+      }
+    ]);
   });
 });

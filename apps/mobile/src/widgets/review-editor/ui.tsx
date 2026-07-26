@@ -33,7 +33,6 @@ import {
   Keyboard,
   KeyboardAvoidingView,
   LayoutChangeEvent,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -44,7 +43,6 @@ import {
   useWindowDimensions
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { captureRef } from "react-native-view-shot";
 import {
   Button,
   Chip,
@@ -63,12 +61,8 @@ import {
   type CategoryOption
 } from "@/entities/catalog";
 import {
-  artworkLabelMetrics,
-  getStickerArtworkGeometry,
-  isShoplyStickerArtworkVariant,
-  ShoplyStickerArtwork,
+  ReviewStickerArtwork,
   syncReviewPurchaseVerificationQueries,
-  textStickerBackdropColor,
   textStickerLabelWidth
 } from "@/entities/review";
 import {
@@ -102,7 +96,7 @@ import type {
   MerchantIdentityCandidate
 } from "@/shared/api/generated/shoply";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
-import { LinkStickerCanvas, type MediaCanvasTransform } from "@/widgets/link-sticker-canvas";
+import { LinkStickerCanvas } from "@/widgets/link-sticker-canvas";
 import { Image as ExpoImage } from "expo-image";
 import Animated, {
   FadeIn,
@@ -113,7 +107,6 @@ import Animated, {
   useAnimatedScrollHandler,
   useSharedValue
 } from "react-native-reanimated";
-import Svg, { Circle, G, Path, Polygon, Rect, Text as SvgText } from "react-native-svg";
 import {
   disclosureOptions,
   getReviewDetailsFieldVisibility,
@@ -126,10 +119,10 @@ import {
 } from "./model/review-details-form";
 import { getReviewBodyGuideContent } from "./model/review-body-guide";
 import { centeredControlLeft } from "./model/centered-controls";
-import { attachReviewLinksConcurrently } from "./model/review-link-attachments";
 import { isReviewMediaReadyForDetails } from "./model/media-readiness";
 import { shouldShowCameraControls } from "./model/media-controls";
-import { prepareReviewMediaSequentially } from "./model/media-upload-preparation";
+import { prepareReviewMediaForDirectUpload } from "./model/media-upload-preparation";
+import { runReviewPublicationSequence } from "./model/review-publication-sequence";
 import {
   resolveReviewSubmissionDependencies,
   ReviewSubmissionDependencyError
@@ -182,7 +175,6 @@ interface DraftReviewMedia {
   trimDurationMs?: number | null;
   mutedByDefault: boolean;
   links: DraftDirectPurchaseLink[];
-  transform: MediaCanvasTransform;
   source: "camera" | "gallery";
 }
 
@@ -299,19 +291,11 @@ const textStickerFontSizeRange = {
   max: 72,
   step: 2
 } as const;
-const defaultMediaTransform: MediaCanvasTransform = {
-  scale: 1,
-  translateXRatio: 0,
-  translateYRatio: 0
-};
-const captureCanvasSize = {
+const defaultReviewImageFrameSize = {
   width: 360,
   height: 450
 } as const;
-const captureOutputSize = {
-  width: 1080,
-  height: 1350
-} as const;
+const reviewImageUploadQuality = 0.82;
 const mediaBottomHorizontalInset = 10;
 const captureButtonSize = 60;
 const reviewMediaLimit = 5;
@@ -383,8 +367,7 @@ function createDraftMedia(input: {
     trimDurationMs: input.trimDurationMs ?? null,
     mutedByDefault: input.mediaType === "video" ? input.mutedByDefault !== false : true,
     source: input.source,
-    links: [],
-    transform: { ...defaultMediaTransform }
+    links: []
   };
 }
 
@@ -408,18 +391,6 @@ function createDraftMediaFromAsset(
     trimDurationMs: metadata.mediaType === "video" ? REVIEW_VIDEO_MAX_DURATION_MS : null,
     source
   });
-}
-
-function waitForCaptureLayout() {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, 140);
-  });
-}
-
-function mediaNeedsImageCapture(mediaItem: DraftReviewMedia) {
-  // The editor is a canonical 4:5 image canvas. Always upload that exact crop so the
-  // normalized sticker frame in review detail is identical to the frame used here.
-  return mediaItem.mediaType === "image";
 }
 
 function isEmojiSticker(sticker: {
@@ -511,14 +482,14 @@ function textStickerFontSizePx(sticker: Pick<DraftDirectPurchaseLink, "fontSizeP
 
 function textStickerSizeForLabel(label: string, fontSizePx: number) {
   const width = Math.min(
-    captureCanvasSize.width * 0.9,
+    defaultReviewImageFrameSize.width * 0.9,
     Math.max(64, textStickerLabelWidth(label, fontSizePx) + 26)
   );
   const height = Math.max(34, fontSizePx * 1.18 + 10);
 
   return {
-    widthRatio: Number((width / captureCanvasSize.width).toFixed(3)),
-    heightRatio: Number((height / captureCanvasSize.height).toFixed(3))
+    widthRatio: Number((width / defaultReviewImageFrameSize.width).toFixed(3)),
+    heightRatio: Number((height / defaultReviewImageFrameSize.height).toFixed(3))
   };
 }
 
@@ -555,7 +526,6 @@ export function ReviewEditor() {
   const recordingStartedAtRef = useRef<number | null>(null);
   const activeVideoPlaybackStopRef = useRef<(() => void) | null>(null);
   const rejectedVideoIdsRef = useRef(new Set<string>());
-  const transformCaptureRef = useRef<View>(null);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [microphonePermission, requestMicrophonePermission] = useMicrophonePermissions();
   const categoryQuery = useReviewCategoryTree();
@@ -569,7 +539,6 @@ export function ReviewEditor() {
   const [activeMediaId, setActiveMediaId] = useState<string | null>(null);
   const [cameraMode, setCameraMode] = useState(false);
   const [cameraCaptureMode, setCameraCaptureMode] = useState<"picture" | "video">("picture");
-  const [transformCaptureMedia, setTransformCaptureMedia] = useState<DraftReviewMedia | null>(null);
   const [cameraAvailable, setCameraAvailable] = useState<boolean | null>(
     Platform.OS === "web" ? null : true
   );
@@ -890,7 +859,6 @@ export function ReviewEditor() {
     setMediaItems([]);
     setActiveMediaId(null);
     setCameraMode(false);
-    setTransformCaptureMedia(null);
     setCapturing(false);
     setRecordingVideo(false);
     recordingStartedAtRef.current = null;
@@ -939,7 +907,7 @@ export function ReviewEditor() {
 
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ["images", "videos"],
-      quality: 0.86,
+      quality: reviewImageUploadQuality,
       allowsMultipleSelection: true,
       orderedSelection: true,
       selectionLimit: availableSlots,
@@ -984,7 +952,7 @@ export function ReviewEditor() {
     setPublishedReview(null);
     router.replace({
       pathname: "/review/[reviewId]",
-      params: { reviewId }
+      params: { reviewId, entrySource: "review_create" }
     });
   };
 
@@ -1092,7 +1060,7 @@ export function ReviewEditor() {
     setCapturing(true);
     try {
       const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.92,
+        quality: reviewImageUploadQuality,
         skipProcessing: false
       });
       if (sessionVersion !== createSessionVersionRef.current) return;
@@ -1245,13 +1213,6 @@ export function ReviewEditor() {
     void Haptics.selectionAsync();
   }, [activeMedia]);
 
-  const updateActiveMediaTransform = (transform: MediaCanvasTransform) => {
-    if (!activeMedia) return;
-    setMediaItems((items) =>
-      items.map((item) => (item.id === activeMedia.id ? { ...item, transform } : item))
-    );
-  };
-
   const selectActiveMedia = (id: string | null) => {
     if (id !== activeMediaId) stopActiveVideoPlayback();
     const nextMedia = id ? mediaItems.find((item) => item.id === id) : null;
@@ -1286,6 +1247,28 @@ export function ReviewEditor() {
   const buildDirectLink = (patch?: Partial<DraftDirectPurchaseLink>): DraftDirectPurchaseLink => {
     const nextIndex = activeLinks.length + 1;
     const stickerType = patch?.stickerType ?? "button";
+    const widthRatio =
+      patch?.widthRatio ??
+      (stickerType === "hotspot_dot"
+        ? 0.1
+        : stickerType === "text"
+          ? 0.22
+          : stickerType === "uploaded_image"
+            ? 0.2
+            : stickerType === "asset_cutout"
+              ? 0.2
+              : 0.16);
+    const heightRatio =
+      patch?.heightRatio ??
+      (stickerType === "hotspot_dot"
+        ? 0.074
+        : stickerType === "text"
+          ? 0.062
+          : stickerType === "uploaded_image"
+            ? 0.1
+            : stickerType === "asset_cutout"
+              ? 0.074
+              : 0.056);
 
     return {
       id: `direct-link-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -1302,26 +1285,10 @@ export function ReviewEditor() {
       stickerType,
       xRatio: 0.5,
       yRatio: 0.5,
-      widthRatio:
-        stickerType === "hotspot_dot"
-          ? 0.1
-          : stickerType === "text"
-            ? 0.22
-            : stickerType === "uploaded_image"
-              ? 0.2
-              : stickerType === "asset_cutout"
-                ? 0.2
-                : 0.16,
-      heightRatio:
-        stickerType === "hotspot_dot"
-          ? 0.074
-          : stickerType === "text"
-            ? 0.062
-            : stickerType === "uploaded_image"
-              ? 0.1
-              : stickerType === "asset_cutout"
-                ? 0.074
-                : 0.056,
+      widthRatio,
+      heightRatio,
+      editorInitialWidthRatio: widthRatio,
+      editorInitialHeightRatio: heightRatio,
       textColor: stickerType === "text" ? defaultTextStickerColor : undefined,
       fontSizePx: stickerType === "text" ? defaultTextStickerFontSizePx : undefined,
       ...patch
@@ -1394,7 +1361,7 @@ export function ReviewEditor() {
 
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ["images"],
-      quality: 0.9,
+      quality: reviewImageUploadQuality,
       allowsMultipleSelection: false
     });
     const asset = result.canceled ? null : result.assets[0];
@@ -1622,56 +1589,20 @@ export function ReviewEditor() {
     }, [handleBackPress])
   );
 
-  const prepareMediaForUpload = async (
-    mediaItem: DraftReviewMedia,
-    index: number
-  ): Promise<DraftMediaInput> => {
-    if (!mediaNeedsImageCapture(mediaItem)) {
-      return {
-        uri: mediaItem.uri,
-        file: mediaItem.file,
-        mediaType: mediaItem.mediaType,
-        fileName: mediaItem.fileName,
-        mimeType: mediaItem.mimeType,
-        width: mediaItem.width,
-        height: mediaItem.height,
-        durationMs: mediaItem.durationMs,
-        trimStartMs: mediaItem.trimStartMs,
-        trimDurationMs: mediaItem.trimDurationMs,
-        mutedByDefault: mediaItem.mutedByDefault,
-        sortOrder: index
-      };
-    }
-
-    try {
-      setTransformCaptureMedia(mediaItem);
-      await waitForCaptureLayout();
-
-      if (!transformCaptureRef.current) {
-        throw new Error("편집한 이미지를 업로드용으로 준비하지 못했어요.");
-      }
-
-      const uri = await captureRef(transformCaptureRef.current, {
-        format: "jpg",
-        quality: 0.92,
-        result: "tmpfile",
-        width: captureOutputSize.width,
-        height: captureOutputSize.height
-      });
-
-      return {
-        uri,
-        mediaType: "image",
-        fileName: `shoply-edited-${index + 1}.jpg`,
-        mimeType: "image/jpeg",
-        width: captureOutputSize.width,
-        height: captureOutputSize.height,
-        sortOrder: index
-      };
-    } finally {
-      setTransformCaptureMedia(null);
-    }
-  };
+  const toMediaUploadInput = (mediaItem: DraftReviewMedia, index: number): DraftMediaInput => ({
+    uri: mediaItem.uri,
+    file: mediaItem.file,
+    mediaType: mediaItem.mediaType,
+    fileName: mediaItem.fileName,
+    mimeType: mediaItem.mimeType,
+    width: mediaItem.width,
+    height: mediaItem.height,
+    durationMs: mediaItem.durationMs,
+    trimStartMs: mediaItem.trimStartMs,
+    trimDurationMs: mediaItem.trimDurationMs,
+    mutedByDefault: mediaItem.mutedByDefault,
+    sortOrder: index
+  });
 
   const removeSelectedLink = () => {
     if (!selectedLinkId) return;
@@ -1683,20 +1614,6 @@ export function ReviewEditor() {
   };
 
   const goDetails = () => {
-    if (!mediaItems.some((item) => item.mediaType === "image")) {
-      Alert.alert("사진이 필요해요", "리뷰 사진을 하나 이상 선택해주세요.");
-      return;
-    }
-    const missingStickerIndex = mediaItems.findIndex((item) => item.links.length === 0);
-    if (missingStickerIndex >= 0) {
-      setActiveMediaId(mediaItems[missingStickerIndex]?.id ?? null);
-      setStickerTrayMode("menu");
-      Alert.alert(
-        "스티커를 하나씩 추가해주세요",
-        "사진과 영상마다 + 버튼에서 스티커를 하나 이상 추가하면 다음 단계가 열려요."
-      );
-      return;
-    }
     if (invalidStickerLinks.length > 0) {
       Alert.alert("스티커 링크 확인 필요", "올바른 http 또는 https 상품 URL을 입력해주세요.");
       return;
@@ -1731,16 +1648,6 @@ export function ReviewEditor() {
       Alert.alert("미디어가 필요해요", "리뷰 사진이나 영상을 하나 이상 선택해주세요.");
       return;
     }
-    if (!mediaItems.some((item) => item.mediaType === "image")) {
-      setStep("media");
-      Alert.alert("사진이 필요해요", "리뷰 사진을 하나 이상 선택해주세요.");
-      return;
-    }
-    if (mediaItems.some((item) => item.links.length === 0)) {
-      setStep("media");
-      Alert.alert("스티커를 확인해주세요", "사진과 영상마다 스티커를 하나 이상 추가해주세요.");
-      return;
-    }
     if (!selectedCategory) {
       Alert.alert("카테고리 선택 필요", "카테고리를 선택해야 게시 요청까지 진행할 수 있어요.");
       return;
@@ -1769,17 +1676,9 @@ export function ReviewEditor() {
     const normalizedBody = values.body?.trim() ?? "";
     const normalizedPrice = parsePurchasePrice(values.purchasePrice);
     let submissionStage: ReviewSubmissionStage = "merchant";
-    let mediaPreparationCurrent = true;
+    const preparedMedia = prepareReviewMediaForDirectUpload(mediaItems, toMediaUploadInput);
 
     setSubmitting(true);
-    const preparedMediaPromise = prepareReviewMediaSequentially(
-      mediaItems,
-      prepareMediaForUpload,
-      () => mediaPreparationCurrent && sessionVersion === createSessionVersionRef.current
-    ).then(
-      (value) => ({ status: "fulfilled" as const, value }),
-      (reason: unknown) => ({ status: "rejected" as const, reason })
-    );
     try {
       const productIdentityName = reviewProductIdentityName({
         productName: normalizedProductName,
@@ -1832,84 +1731,88 @@ export function ReviewEditor() {
       });
       if (sessionVersion !== createSessionVersionRef.current) return;
       submissionStage = "media";
-      const preparedMediaResult = await preparedMediaPromise;
-      if (preparedMediaResult.status === "rejected") throw preparedMediaResult.reason;
-      const preparedMedia = preparedMediaResult.value;
-      if (sessionVersion !== createSessionVersionRef.current) return;
 
-      const attachedMedia = await Promise.all(
-        preparedMedia.map(async ({ mediaItem, uploadMedia }) => ({
+      // Media and link writes increment the review edit version. Keep them ordered so
+      // every attachment settles before publish, including on older server revisions.
+      const { published } = await runReviewPublicationSequence({
+        mediaAttachments: preparedMedia.map(({ mediaItem, uploadMedia }) => async () => ({
           mediaItem,
           media: await attachReviewMedia(draft.id, uploadMedia)
-        }))
-      );
-      if (sessionVersion !== createSessionVersionRef.current) return;
-
-      submissionStage = "link";
-      const resolveOfferOnce = createDeduplicatedDirectPurchaseOfferResolver();
-      const preparedLinks = await Promise.all(
-        attachedMedia.flatMap(({ mediaItem, media }) =>
-          mediaItem.links.filter(isPurchaseLinkSticker).map(async (link) => {
-            const linkMerchant =
-              resolvedLinkMerchants[purchaseLinks.findIndex((item) => item.id === link.id)];
-            const normalizedUrl = linkMerchant?.url ?? normalizeReviewPurchaseUrl(link.url);
-            if (!normalizedUrl) {
-              throw new Error("상품 URL을 다시 확인해주세요.");
-            }
-            const linkWithMerchant = {
-              ...link,
-              url: normalizedUrl,
-              ...(linkMerchant
-                ? {
-                    merchantSiteId: linkMerchant.id,
-                    merchantName: linkMerchant.name
-                  }
-                : {})
-            };
-            const [assetUrl, resolved] = await Promise.all([
-              linkWithMerchant.stickerType === "uploaded_image" && linkWithMerchant.assetUri
-                ? uploadReviewStickerImage({
-                    uri: linkWithMerchant.assetUri,
-                    file: linkWithMerchant.assetFile,
-                    fileName: linkWithMerchant.assetFileName,
-                    mimeType: linkWithMerchant.assetMimeType
+        })),
+        linkAttachments: async (attachedMedia) => {
+          if (sessionVersion !== createSessionVersionRef.current) {
+            throw new Error("Review submission was cancelled");
+          }
+          submissionStage = "link";
+          const resolveOfferOnce = createDeduplicatedDirectPurchaseOfferResolver();
+          const preparedLinks = await Promise.all(
+            attachedMedia.flatMap(({ mediaItem, media }) =>
+              mediaItem.links.filter(isPurchaseLinkSticker).map(async (link) => {
+                const linkMerchant =
+                  resolvedLinkMerchants[purchaseLinks.findIndex((item) => item.id === link.id)];
+                const normalizedUrl = linkMerchant?.url ?? normalizeReviewPurchaseUrl(link.url);
+                if (!normalizedUrl) {
+                  throw new Error("상품 URL을 다시 확인해주세요.");
+                }
+                const linkWithMerchant = {
+                  ...link,
+                  url: normalizedUrl,
+                  ...(linkMerchant
+                    ? {
+                        merchantSiteId: linkMerchant.id,
+                        merchantName: linkMerchant.name
+                      }
+                    : {})
+                };
+                const [assetUrl, resolved] = await Promise.all([
+                  linkWithMerchant.stickerType === "uploaded_image" && linkWithMerchant.assetUri
+                    ? uploadReviewStickerImage({
+                        uri: linkWithMerchant.assetUri,
+                        file: linkWithMerchant.assetFile,
+                        fileName: linkWithMerchant.assetFileName,
+                        mimeType: linkWithMerchant.assetMimeType
+                      })
+                    : Promise.resolve(linkWithMerchant.assetUrl),
+                  resolveOfferOnce({
+                    productId: product!.id,
+                    productName: productIdentityName,
+                    link: linkWithMerchant,
+                    price: normalizedPrice || undefined
                   })
-                : Promise.resolve(linkWithMerchant.assetUrl),
-              resolveOfferOnce({
-                productId: product!.id,
-                productName: productIdentityName,
-                link: linkWithMerchant,
-                price: normalizedPrice || undefined
+                ]);
+
+                return {
+                  link: { ...linkWithMerchant, assetUrl },
+                  mediaId: media.id,
+                  resolved
+                };
               })
-            ]);
+            )
+          );
+          if (sessionVersion !== createSessionVersionRef.current) {
+            throw new Error("Review submission was cancelled");
+          }
 
-            return {
-              link: { ...linkWithMerchant, assetUrl },
-              mediaId: media.id,
-              resolved
-            };
-          })
-        )
-      );
-      if (sessionVersion !== createSessionVersionRef.current) return;
-
-      // Link rows are independent and the server increments activeLinkCount atomically.
-      await attachReviewLinksConcurrently(
-        preparedLinks.map(
-          ({ link, mediaId, resolved }) =>
-            () =>
-              addDirectPurchaseLink(draft.id, link, {
-                productId: product!.id,
-                productOfferId: resolved.offer.id,
-                commerceDestinationId: resolved.destination.id,
-                mediaId
-              })
-        )
-      );
-      if (sessionVersion !== createSessionVersionRef.current) return;
-
-      submissionStage = "publish";
-      const published = await requestReviewPublish(draft.id);
+          return preparedLinks.map(
+            ({ link, mediaId, resolved }) =>
+              () =>
+                addDirectPurchaseLink(draft.id, link, {
+                  productId: product!.id,
+                  productOfferId: resolved.offer.id,
+                  commerceDestinationId: resolved.destination.id,
+                  mediaId
+                })
+          );
+        },
+        publish: () => {
+          if (sessionVersion !== createSessionVersionRef.current) {
+            throw new Error("Review submission was cancelled");
+          }
+          submissionStage = "publish";
+          return requestReviewPublish(draft.id);
+        },
+        isCurrent: () => sessionVersion === createSessionVersionRef.current
+      });
       if (sessionVersion !== createSessionVersionRef.current) return;
       const publishedReviewId = published.id ?? draft.id;
       void invalidatePublishedReviewQueries(queryClient, user.id, publishedReviewId).catch(
@@ -1941,7 +1844,6 @@ export function ReviewEditor() {
       ]);
       Alert.alert("리뷰 등록 실패", reviewSubmissionFailureMessage(failureStage, failureReason));
     } finally {
-      mediaPreparationCurrent = false;
       if (sessionVersion === createSessionVersionRef.current) setSubmitting(false);
     }
   };
@@ -1951,10 +1853,6 @@ export function ReviewEditor() {
       <>
         <NativeStatusBar barStyle="light-content" translucent backgroundColor="transparent" />
         <View style={[styles.mediaEditorScreen, { backgroundColor: "#050507" }]}>
-          <HiddenMediaCaptureCanvases
-            transformCaptureRef={transformCaptureRef}
-            transformCaptureMedia={transformCaptureMedia}
-          />
           <MediaEditorStep
             mediaItems={mediaItems}
             activeMedia={activeMedia}
@@ -1983,7 +1881,6 @@ export function ReviewEditor() {
             setSelectedLinkId={setSelectedLinkId}
             setCameraCaptureMode={setCameraCaptureMode}
             updateLink={updateLink}
-            updateActiveMediaTransform={updateActiveMediaTransform}
             toggleActiveVideoMuted={toggleActiveVideoMuted}
             updateActiveVideoDuration={updateActiveVideoDuration}
             updateActiveVideoDimensions={updateActiveVideoDimensions}
@@ -2086,10 +1983,6 @@ export function ReviewEditor() {
 
   return (
     <>
-      <HiddenMediaCaptureCanvases
-        transformCaptureRef={transformCaptureRef}
-        transformCaptureMedia={transformCaptureMedia}
-      />
       <KeyboardAvoidingView
         style={{ flex: 1, backgroundColor: theme.semantic.color.background }}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -2228,7 +2121,6 @@ function MediaEditorStep({
   setSelectedLinkId,
   setCameraCaptureMode,
   updateLink,
-  updateActiveMediaTransform,
   toggleActiveVideoMuted,
   updateActiveVideoDuration,
   updateActiveVideoDimensions,
@@ -2270,7 +2162,6 @@ function MediaEditorStep({
   setSelectedLinkId: (id: string | null) => void;
   setCameraCaptureMode: (mode: "picture" | "video") => void;
   updateLink: (id: string, patch: Partial<DraftDirectPurchaseLink>) => void;
-  updateActiveMediaTransform: (transform: MediaCanvasTransform) => void;
   toggleActiveVideoMuted: () => void;
   updateActiveVideoDuration: (durationSeconds: number) => void;
   updateActiveVideoDimensions: (width: number, height: number) => void;
@@ -2285,8 +2176,10 @@ function MediaEditorStep({
   onBack: () => void;
   goDetails: () => void;
 }) {
+  const theme = useShoplyTheme();
   const windowSize = useWindowDimensions();
   const [mediaSlotSize, setMediaSlotSize] = useState<MeasuredSize>({ width: 0, height: 0 });
+  const [bottomOverlayHeight, setBottomOverlayHeight] = useState(0);
   const turnActiveMedia = (direction: -1 | 1) => {
     if (mediaItems.length <= 1 || !activeMedia) return;
     const activeIndex = Math.max(
@@ -2330,6 +2223,12 @@ function MediaEditorStep({
         : { width, height }
     );
   }, []);
+  const handleBottomOverlayLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextHeight = event.nativeEvent.layout.height;
+    setBottomOverlayHeight((current) =>
+      Math.abs(current - nextHeight) < 0.5 ? current : nextHeight
+    );
+  }, []);
   const showStickerTools = Boolean(stickerTrayMode || selectedLink);
   const showCameraControls = shouldShowCameraControls({
     stickerToolsOpen: showStickerTools,
@@ -2339,7 +2238,9 @@ function MediaEditorStep({
   const previewAspectRatio =
     activeMedia?.mediaType === "video"
       ? windowSize.width / Math.max(1, windowSize.height)
-      : captureCanvasSize.width / captureCanvasSize.height;
+      : activeMedia?.width && activeMedia.height
+        ? activeMedia.width / activeMedia.height
+        : defaultReviewImageFrameSize.width / defaultReviewImageFrameSize.height;
   const mediaFrameStyle = useMemo(
     () => mediaFrameSizeStyle(mediaSlotSize, previewAspectRatio),
     [mediaSlotSize, previewAspectRatio]
@@ -2371,7 +2272,8 @@ function MediaEditorStep({
             <Button
               label="다음"
               size="sm"
-              icon={<ChevronRight size={16} color="white" />}
+              variant="onPrimary"
+              icon={<ChevronRight size={16} color={theme.component.button.onPrimary.text} />}
               iconPosition="right"
               accessibilityHint="상품명과 리뷰 본문 입력으로 이동합니다"
               onPress={goDetails}
@@ -2393,14 +2295,13 @@ function MediaEditorStep({
               mediaDurationMs={activeMedia.durationMs}
               videoClipStartMs={activeMedia.trimStartMs}
               videoMaxDurationSeconds={REVIEW_VIDEO_MAX_DURATION_SECONDS}
-              mediaTransform={activeMedia.transform}
+              videoControlsBottomInset={bottomOverlayHeight}
               mediaTransformEnabled={false}
               stickers={directLinks}
               selectedStickerId={selectedLinkId}
               onSelectSticker={setSelectedLinkId}
               onEditSticker={openCanvasStickerEditor}
               onChangeSticker={updateLink}
-              onChangeMediaTransform={updateActiveMediaTransform}
               onSwipeMedia={selectedLinkId ? undefined : turnActiveMedia}
               onVideoDurationChange={updateActiveVideoDuration}
               onVideoDimensionsChange={updateActiveVideoDimensions}
@@ -2416,6 +2317,7 @@ function MediaEditorStep({
                 onPress={toggleActiveVideoMuted}
                 style={({ pressed }) => [
                   styles.editorVideoMuteButton,
+                  { top: Math.max(topInset, 8) + 52 },
                   { opacity: pressed ? 0.7 : 1 }
                 ]}
               >
@@ -2443,7 +2345,10 @@ function MediaEditorStep({
         )}
       </View>
 
-      <View style={[styles.mediaBottomOverlay, { paddingBottom: Math.max(bottomInset + 10, 16) }]}>
+      <View
+        onLayout={handleBottomOverlayLayout}
+        style={[styles.mediaBottomOverlay, { paddingBottom: Math.max(bottomInset + 10, 16) }]}
+      >
         {stickerTrayMode ? (
           <StickerTray
             mode={stickerTrayMode}
@@ -2799,156 +2704,13 @@ function MediaRail({
   );
 }
 
-function TransformedMediaCaptureCanvas({
-  refView,
-  mediaItem
-}: {
-  refView: RefObject<View | null>;
-  mediaItem: DraftReviewMedia | null;
-}) {
-  return (
-    <View pointerEvents="none" style={styles.transformCaptureHost}>
-      <View ref={refView} collapsable={false} style={styles.transformCaptureCanvas}>
-        {mediaItem ? (
-          <>
-            <View
-              style={[StyleSheet.absoluteFill, transformedMediaCaptureStyle(mediaItem.transform)]}
-            >
-              <ExpoImage
-                source={{ uri: mediaItem.uri }}
-                style={StyleSheet.absoluteFill}
-                contentFit="cover"
-              />
-            </View>
-            {mediaItem.links.filter(isDecorativeSticker).map((sticker) => (
-              <CaptureDecorativeSticker key={sticker.id} sticker={sticker} />
-            ))}
-          </>
-        ) : null}
-      </View>
-    </View>
-  );
-}
-
-function HiddenMediaCaptureCanvases({
-  transformCaptureRef,
-  transformCaptureMedia
-}: {
-  transformCaptureRef: RefObject<View | null>;
-  transformCaptureMedia: DraftReviewMedia | null;
-}) {
-  return (
-    <TransformedMediaCaptureCanvas
-      refView={transformCaptureRef}
-      mediaItem={transformCaptureMedia}
-    />
-  );
-}
-
-function CaptureDecorativeSticker({ sticker }: { sticker: DraftDirectPurchaseLink }) {
-  const baseWidth = Math.max(24, captureCanvasSize.width * sticker.widthRatio);
-  const baseHeight = Math.max(24, captureCanvasSize.height * sticker.heightRatio);
-  const left = clampNumber(
-    sticker.xRatio * captureCanvasSize.width - baseWidth / 2,
-    0,
-    captureCanvasSize.width - baseWidth
-  );
-  const top = clampNumber(
-    sticker.yRatio * captureCanvasSize.height - baseHeight / 2,
-    0,
-    captureCanvasSize.height - baseHeight
-  );
-
-  if (isEmojiSticker(sticker)) {
-    const width = baseWidth;
-    const height = baseHeight;
-    const fontSize = Math.max(28, Math.min(width, height) * 0.82);
-    return (
-      <View
-        pointerEvents="none"
-        style={[styles.captureVisualSticker, { height, left, top, width }]}
-      >
-        <ShoplyText
-          variant="titleLg"
-          numberOfLines={1}
-          style={[styles.captureEmojiStickerLabel, { fontSize, lineHeight: fontSize * 1.08 }]}
-        >
-          {sticker.emoji ?? sticker.label}
-        </ShoplyText>
-      </View>
-    );
-  }
-
-  const fontSize = captureTextFontSize(baseHeight, sticker.textScale, sticker.fontSizePx);
-  const width = Math.max(
-    baseWidth,
-    Math.min(captureCanvasSize.width * 0.9, textStickerLabelWidth(sticker.label, fontSize) + 26)
-  );
-  const height = Math.max(baseHeight, fontSize * 1.18 + 10);
-  const textLeft = clampNumber(
-    sticker.xRatio * captureCanvasSize.width - width / 2,
-    0,
-    captureCanvasSize.width - width
-  );
-  const textTop = clampNumber(
-    sticker.yRatio * captureCanvasSize.height - height / 2,
-    0,
-    captureCanvasSize.height - height
-  );
-  return (
-    <View
-      pointerEvents="none"
-      style={[
-        styles.captureTextSticker,
-        {
-          backgroundColor: textStickerBackdropColor(sticker.textColor ?? defaultTextStickerColor),
-          height,
-          left: textLeft,
-          top: textTop,
-          width
-        }
-      ]}
-    >
-      <ShoplyText
-        variant="titleMd"
-        ellipsizeMode="tail"
-        numberOfLines={1}
-        style={[
-          styles.captureTextStickerLabel,
-          {
-            color: sticker.textColor ?? defaultTextStickerColor,
-            fontSize,
-            lineHeight: fontSize * 1.12
-          }
-        ]}
-      >
-        {sticker.label}
-      </ShoplyText>
-    </View>
-  );
-}
-
-function captureTextFontSize(stickerHeight: number, textScale = 1, fontSizePx?: number) {
-  return clampTextFontSizePx(fontSizePx ?? stickerHeight * 0.58 * textScale);
-}
-
-function transformedMediaCaptureStyle(transform: MediaCanvasTransform) {
-  return {
-    transform: [
-      { translateX: transform.translateXRatio * captureCanvasSize.width },
-      { translateY: transform.translateYRatio * captureCanvasSize.height },
-      { scale: transform.scale }
-    ]
-  } as const;
-}
-
 function mediaFrameSizeStyle(slotSize: MeasuredSize, aspectRatio: number) {
   if (slotSize.width <= 0 || slotSize.height <= 0) return null;
 
   const safeAspectRatio =
     Number.isFinite(aspectRatio) && aspectRatio > 0
       ? aspectRatio
-      : captureCanvasSize.width / captureCanvasSize.height;
+      : defaultReviewImageFrameSize.width / defaultReviewImageFrameSize.height;
   const widthLimitedHeight = slotSize.width / safeAspectRatio;
   if (widthLimitedHeight <= slotSize.height) {
     return {
@@ -2961,10 +2723,6 @@ function mediaFrameSizeStyle(slotSize: MeasuredSize, aspectRatio: number) {
     height: slotSize.height,
     width: slotSize.height * safeAspectRatio
   };
-}
-
-function clampNumber(value: number, min: number, max: number) {
-  return Math.min(Math.max(min, value), Math.max(min, max));
 }
 
 function OverlayIconButton({
@@ -3021,6 +2779,8 @@ function StickerTray({
           </ShoplyText>
         </View>
         <View style={styles.stickerTrayContent}>
+          {/* Text and emoji depended on image composition. Keep new stickers on the
+              server-persisted overlay path so their positions survive publication. */}
           <StickerTrayItem
             label="사진"
             icon={<Images size={25} color="white" strokeWidth={2.4} />}
@@ -3035,22 +2795,10 @@ function StickerTray({
             onPress={() => onSelectMode("sticker")}
           />
           <StickerTrayItem
-            label="이모지"
-            emoji="✨"
-            toolOnly
-            onPress={() => onSelectMode("emoji")}
-          />
-          <StickerTrayItem
             label="버튼"
             visualVariant="chrome"
             toolOnly
             onPress={() => onSelectMode("button")}
-          />
-          <StickerTrayItem
-            label="텍스트"
-            icon={<Type size={25} color="white" strokeWidth={2.6} />}
-            toolOnly
-            onPress={() => onSelectMode("text")}
           />
         </View>
       </Animated.View>
@@ -3174,9 +2922,14 @@ function StickerTrayItem({
     void Haptics.selectionAsync();
     onPress();
   };
+  const accessibleName = stickerDisplayName(label, emoji, visualVariant);
 
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={`${label} 추가`} onPress={firePress}>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${accessibleName} 추가`}
+      onPress={firePress}
+    >
       <View
         style={[
           styles.stickerTrayItem,
@@ -3212,7 +2965,7 @@ function StickerTrayItem({
           </View>
         ) : visualVariant && visualVariant !== "pill" && visualVariant !== "emoji" ? (
           <View style={styles.stickerTrayArtwork}>
-            <PresetArtwork variant={visualVariant as StickerArtworkVariant} label={label} />
+            <ReviewStickerArtwork variant={visualVariant as StickerArtworkVariant} label={label} />
           </View>
         ) : (
           <ShoplyText
@@ -3225,163 +2978,6 @@ function StickerTrayItem({
         )}
       </View>
     </Pressable>
-  );
-}
-
-function PresetArtwork({ variant, label }: { variant: StickerArtworkVariant; label: string }) {
-  if (isShoplyStickerArtworkVariant(variant)) {
-    return <ShoplyStickerArtwork variant={variant} label={label} />;
-  }
-
-  const geometry = getStickerArtworkGeometry(variant);
-  const textColor = variant === "chrome" ? "#080B12" : "#FFFFFF";
-  const labelBackground =
-    variant === "chrome" ? "rgba(255, 255, 255, 0.72)" : "rgba(5, 5, 7, 0.44)";
-
-  return (
-    <View style={styles.presetArtwork}>
-      <Svg width="100%" height="100%" viewBox={geometry.viewBox} style={StyleSheet.absoluteFill}>
-        {variant === "spark" ? (
-          <Polygon
-            points="70,5 82,31 111,25 91,47 109,73 78,61 55,84 56,54 27,40 57,34"
-            fill="#FFD84D"
-            stroke="#16171C"
-            strokeWidth="6"
-            strokeLinejoin="round"
-          />
-        ) : variant === "cart" ? (
-          <G>
-            <Circle cx="70" cy="46" r="38" fill="#FFFFFF" />
-            <Circle cx="73" cy="49" r="32" fill="#0B0B0F" opacity="0.28" />
-            <Circle cx="68" cy="43" r="31" fill="#F8FAFC" />
-            <Circle cx="68" cy="43" r="25" fill="#FDE047" />
-            <Path
-              d="M50 33h7l4 19h23l6-14H62"
-              stroke="#101318"
-              strokeWidth="7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              fill="none"
-            />
-            <Circle cx="65" cy="62" r="4.5" fill="#101318" />
-            <Circle cx="82" cy="62" r="4.5" fill="#101318" />
-            <Path d="M46 22c14-10 34-9 46 2" stroke="#FFFFFF" strokeWidth="5" opacity="0.72" />
-          </G>
-        ) : variant === "bag" ? (
-          <G>
-            <Path
-              d="M24 27c0-8 7-14 15-14h60c8 0 15 6 15 14v42c0 8-7 14-15 14H39c-8 0-15-6-15-14V27Z"
-              fill="#FFFFFF"
-            />
-            <Path d="M38 27h68l8 47H29l9-47Z" fill="#0B0B0F" opacity="0.3" />
-            <Path d="M34 25h57l-4 50H27l7-50Z" fill="#55E2B2" />
-            <Path d="M88 25h19l9 48H86l2-48Z" fill="#7C3AED" />
-            <Path d="M52 32c0-17 34-17 34 0" stroke="#0B0B0F" strokeWidth="7" fill="none" />
-            <Path d="M43 31h42" stroke="#A7F3D0" strokeWidth="4" opacity="0.8" />
-          </G>
-        ) : variant === "arrow" ? (
-          <G>
-            <Path d="M12 39 39 16h47l19 14 15 14-28 30H39L12 58Z" fill="#FFFFFF" />
-            <Path d="M20 43 43 22h39l30 22-29 25H43L20 55Z" fill="#0B0B0F" />
-            <Path d="M16 37 43 17h37l33 25-32 28H42L16 53Z" fill="#0F7BFF" />
-            <Circle cx="41" cy="45" r="9" fill="#FFFFFF" />
-            <Circle cx="41" cy="45" r="5" fill="#0B0B0F" />
-            <Path d="M25 49c-20 13-12 25 14 4" stroke="#0B0B0F" strokeWidth="6" fill="none" />
-            <Path d="M25 49c-13 10-7 16 9 5" stroke="#FFFFFF" strokeWidth="3" fill="none" />
-          </G>
-        ) : variant === "chrome" ? (
-          <G>
-            <Rect x="12" y="20" width="116" height="52" rx="26" fill="#FFFFFF" />
-            <Rect x="20" y="25" width="100" height="42" rx="21" fill="#0B0B0F" opacity="0.2" />
-            <Rect x="18" y="22" width="100" height="42" rx="21" fill="#F8FAFC" />
-            <Path d="M22 52c17-18 48-26 90-23" stroke="#B9C4FF" strokeWidth="12" opacity="0.8" />
-            <Path d="M28 34c26 6 48 4 78-3" stroke="#111827" strokeWidth="4" opacity="0.18" />
-          </G>
-        ) : variant === "ribbon" ? (
-          <G>
-            <Path d="M17 25h94l12 21-12 21H17l14-21Z" fill="#FFFFFF" />
-            <Path d="M25 29h81l10 17-10 17H25l12-17Z" fill="#14B8A6" />
-            <Path d="M35 36h58" stroke="#9FFFE6" strokeWidth="4" opacity="0.7" />
-          </G>
-        ) : variant === "badge" ? (
-          <G>
-            <Circle cx="70" cy="46" r="38" fill="#FFFFFF" />
-            <Circle cx="70" cy="46" r="31" fill="#111827" />
-            <Path d="M70 16 80 36l22 3-16 16 4 22-20-10-20 10 4-22-16-16 22-3Z" fill="#F97316" />
-          </G>
-        ) : variant === "pointer" ? (
-          <G>
-            <Path d="M18 23h72c12 0 22 10 22 22s-10 22-22 22H18l22-22Z" fill="#FFFFFF" />
-            <Path d="M28 29h58c9 0 17 7 17 16S95 61 86 61H28l18-16Z" fill="#8B5CF6" />
-            <Circle cx="87" cy="45" r="8" fill="#FFFFFF" opacity="0.82" />
-          </G>
-        ) : (
-          <G>
-            <Polygon
-              points="70,6 83,25 105,15 111,37 132,43 113,58 119,80 94,75 77,88 64,68 40,82 42,58 12,53 36,37 29,18 55,25"
-              fill="#FFFFFF"
-            />
-            <Polygon
-              points="70,12 82,29 100,22 105,40 124,46 107,58 112,75 91,70 77,82 65,63 45,75 47,56 20,51 42,38 36,23 57,30"
-              fill="#0B0B0F"
-              opacity="0.32"
-            />
-            <Polygon
-              points="69,10 81,28 100,20 105,40 124,45 107,58 112,76 90,71 77,84 64,64 43,77 45,57 17,51 41,37 35,20 57,29"
-              fill="#FF5F57"
-            />
-            <Path d="M112 26 127 18" stroke="#FDE047" strokeWidth="7" strokeLinecap="round" />
-            <Path d="M22 68 9 80" stroke="#FDE047" strokeWidth="7" strokeLinecap="round" />
-            <Path d="M119 66 132 76" stroke="#8B5CF6" strokeWidth="7" strokeLinecap="round" />
-          </G>
-        )}
-        {variant === "spark" ? null : (
-          <SvgArtworkLabel
-            label={label}
-            backgroundColor={labelBackground}
-            textColor={textColor}
-            maxWidth={geometry.labelMaxWidth}
-          />
-        )}
-      </Svg>
-    </View>
-  );
-}
-
-function SvgArtworkLabel({
-  label,
-  backgroundColor,
-  textColor,
-  maxWidth
-}: {
-  label: string;
-  backgroundColor: string;
-  textColor: string;
-  maxWidth: number;
-}) {
-  const metrics = artworkLabelMetrics(label, 12, maxWidth);
-
-  return (
-    <G pointerEvents="none">
-      <Rect
-        x={(140 - metrics.width) / 2}
-        y={35}
-        width={metrics.width}
-        height={22}
-        rx={11}
-        fill={backgroundColor}
-      />
-      <SvgText
-        x={70}
-        y={46 + metrics.fontSize * 0.36}
-        fill={textColor}
-        fontSize={metrics.fontSize}
-        fontWeight="800"
-        textAnchor="middle"
-      >
-        {metrics.text}
-      </SvgText>
-    </G>
   );
 }
 
@@ -3433,6 +3029,13 @@ function StickerInspector({
               .reduceMotion(ReduceMotion.System)}
           >
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${index + 1}번 ${stickerDisplayName(
+                link.label,
+                link.emoji,
+                link.visualVariant
+              )} 스티커 선택`}
+              accessibilityState={{ selected: selectedLinkId === link.id }}
               onPress={() => setSelectedLinkId(link.id)}
               style={[
                 styles.linkPill,
@@ -3454,7 +3057,7 @@ function StickerInspector({
                 ]}
                 numberOfLines={1}
               >
-                {index + 1}. {link.label}
+                {index + 1}. {stickerDisplayName(link.label, link.emoji, link.visualVariant)}
               </ShoplyText>
             </Pressable>
           </Animated.View>
@@ -3487,6 +3090,16 @@ function StickerInspector({
         />
       </View>
     </Animated.View>
+  );
+}
+
+function stickerDisplayName(
+  label: string,
+  emoji?: string,
+  visualVariant?: DraftDirectPurchaseLink["visualVariant"]
+) {
+  return (
+    label.trim() || emoji?.trim() || (visualVariant === "spark" ? "반짝이 장식" : "장식 스티커")
   );
 }
 
@@ -4324,109 +3937,102 @@ function DetailsStep({
         </Animated.View>
       </View>
 
-      <Modal
+      <KeyboardAwareBottomSheet
         visible={categoryOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setCategoryOpen(false)}
+        accessibilityLabel="카테고리 선택 닫기"
+        onClose={() => setCategoryOpen(false)}
+        contentStyle={[
+          styles.categorySheet,
+          { backgroundColor: theme.semantic.color.surface },
+          theme.semantic.shadow.overlay
+        ]}
       >
-        <View style={styles.sheetRoot}>
-          <Pressable style={styles.sheetBackdrop} onPress={() => setCategoryOpen(false)} />
-          <View
-            style={[
-              styles.categorySheet,
-              { backgroundColor: theme.semantic.color.surface },
-              theme.semantic.shadow.overlay
+        <View
+          style={[styles.sheetHandle, { backgroundColor: theme.semantic.color.borderStrong }]}
+        />
+        <View style={styles.sheetHeader}>
+          <View style={{ flex: 1 }}>
+            <ShoplyText variant="titleMd">카테고리 선택</ShoplyText>
+            <ShoplyText variant="caption" color="textMuted">
+              리뷰한 상품과 가장 가까운 카테고리를 선택해주세요.
+            </ShoplyText>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="카테고리 선택 닫기"
+            onPress={() => setCategoryOpen(false)}
+            style={({ pressed }) => [
+              styles.sheetCloseButton,
+              {
+                backgroundColor: theme.semantic.color.surfaceMuted,
+                opacity: pressed ? 0.64 : 1
+              }
             ]}
           >
-            <View
-              style={[styles.sheetHandle, { backgroundColor: theme.semantic.color.borderStrong }]}
-            />
-            <View style={styles.sheetHeader}>
-              <View style={{ flex: 1 }}>
-                <ShoplyText variant="titleMd">카테고리 선택</ShoplyText>
-                <ShoplyText variant="caption" color="textMuted">
-                  리뷰한 상품과 가장 가까운 카테고리를 선택해주세요.
-                </ShoplyText>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="카테고리 선택 닫기"
-                onPress={() => setCategoryOpen(false)}
-                style={({ pressed }) => [
-                  styles.sheetCloseButton,
-                  {
-                    backgroundColor: theme.semantic.color.surfaceMuted,
-                    opacity: pressed ? 0.64 : 1
-                  }
-                ]}
-              >
-                <X size={19} color={theme.semantic.color.text} />
-              </Pressable>
-            </View>
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={styles.categorySheetContent}
-            >
-              <ShoplyText variant="labelMd">대분류</ShoplyText>
-              {categoryOptions.length ? (
-                <View style={styles.chipWrap}>
-                  {categoryOptions.map((item) => (
-                    <Chip
-                      key={item.id}
-                      label={item.name}
-                      selected={selectedParentCategory?.id === item.id}
-                      style={styles.categoryChoice}
-                      onPress={() => {
-                        setCategoryId(item.id);
-                        if (!item.children?.length) setCategoryOpen(false);
-                        void Haptics.selectionAsync();
-                      }}
-                    />
-                  ))}
-                </View>
-              ) : (
-                <ShoplyText variant="bodyMd" color="textMuted">
-                  카테고리를 불러오고 있어요.
-                </ShoplyText>
-              )}
-
-              {childCategoryOptions.length ? (
-                <>
-                  <ShoplyText variant="labelMd">세부 카테고리</ShoplyText>
-                  <View style={styles.chipWrap}>
-                    <Chip
-                      label="전체"
-                      selected={categoryId === selectedParentCategory?.id}
-                      style={styles.categoryChoice}
-                      onPress={() => {
-                        if (selectedParentCategory) {
-                          setCategoryId(selectedParentCategory.id);
-                          setCategoryOpen(false);
-                          void Haptics.selectionAsync();
-                        }
-                      }}
-                    />
-                    {childCategoryOptions.map((item) => (
-                      <Chip
-                        key={item.id}
-                        label={item.name}
-                        selected={categoryId === item.id}
-                        style={styles.categoryChoice}
-                        onPress={() => {
-                          setCategoryId(item.id);
-                          setCategoryOpen(false);
-                          void Haptics.selectionAsync();
-                        }}
-                      />
-                    ))}
-                  </View>
-                </>
-              ) : null}
-            </ScrollView>
-          </View>
+            <X size={19} color={theme.semantic.color.text} />
+          </Pressable>
         </View>
-      </Modal>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.categorySheetContent}
+        >
+          <ShoplyText variant="labelMd">대분류</ShoplyText>
+          {categoryOptions.length ? (
+            <View style={styles.chipWrap}>
+              {categoryOptions.map((item) => (
+                <Chip
+                  key={item.id}
+                  label={item.name}
+                  selected={selectedParentCategory?.id === item.id}
+                  style={styles.categoryChoice}
+                  onPress={() => {
+                    setCategoryId(item.id);
+                    if (!item.children?.length) setCategoryOpen(false);
+                    void Haptics.selectionAsync();
+                  }}
+                />
+              ))}
+            </View>
+          ) : (
+            <ShoplyText variant="bodyMd" color="textMuted">
+              카테고리를 불러오고 있어요.
+            </ShoplyText>
+          )}
+
+          {childCategoryOptions.length ? (
+            <>
+              <ShoplyText variant="labelMd">세부 카테고리</ShoplyText>
+              <View style={styles.chipWrap}>
+                <Chip
+                  label="전체"
+                  selected={categoryId === selectedParentCategory?.id}
+                  style={styles.categoryChoice}
+                  onPress={() => {
+                    if (selectedParentCategory) {
+                      setCategoryId(selectedParentCategory.id);
+                      setCategoryOpen(false);
+                      void Haptics.selectionAsync();
+                    }
+                  }}
+                />
+                {childCategoryOptions.map((item) => (
+                  <Chip
+                    key={item.id}
+                    label={item.name}
+                    selected={categoryId === item.id}
+                    style={styles.categoryChoice}
+                    onPress={() => {
+                      setCategoryId(item.id);
+                      setCategoryOpen(false);
+                      void Haptics.selectionAsync();
+                    }}
+                  />
+                ))}
+              </View>
+            </>
+          ) : null}
+        </ScrollView>
+      </KeyboardAwareBottomSheet>
 
       <KeyboardAwareBottomSheet
         visible={Boolean(identityOpen)}
@@ -4518,59 +4124,48 @@ function PostPublishPurchaseProofSheet({
   const theme = useShoplyTheme();
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onSkip}>
-      <View style={styles.sheetRoot}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="구매인증 건너뛰기"
-          disabled={submitting}
-          style={styles.sheetBackdrop}
-          onPress={onSkip}
-        />
-        <View
-          style={[
-            styles.postPublishProofSheet,
-            {
-              backgroundColor: theme.semantic.color.surface,
-              paddingBottom: Math.max(bottomInset + 16, 24)
-            },
-            theme.semantic.shadow.overlay
-          ]}
-        >
-          <View
-            style={[styles.sheetHandle, { backgroundColor: theme.semantic.color.borderStrong }]}
-          />
-          <View
-            style={[styles.proofSheetIcon, { backgroundColor: theme.semantic.color.surfaceMuted }]}
-          >
-            <Check size={22} color={theme.semantic.color.primary} strokeWidth={2.5} />
-          </View>
-          <View style={styles.proofSheetCopy}>
-            <ShoplyText variant="titleMd">게시 요청을 보냈어요</ShoplyText>
-            <ShoplyText variant="bodyMd" color="textMuted">
-              구매내역을 올리면 확인 뒤 구매인증을 표시해요.
-            </ShoplyText>
-          </View>
-          <View style={styles.footerActions}>
-            <Button
-              label="건너뛰기"
-              variant="secondary"
-              disabled={submitting}
-              onPress={onSkip}
-              style={{ flex: 1 }}
-            />
-            <Button
-              label="구매인증 추가"
-              size="lg"
-              loading={submitting}
-              icon={<Images size={17} color={theme.component.button.primary.text} />}
-              onPress={onSubmit}
-              style={{ flex: 1 }}
-            />
-          </View>
-        </View>
+    <KeyboardAwareBottomSheet
+      visible={visible}
+      accessibilityLabel="구매인증 건너뛰기"
+      dismissible={!submitting}
+      onClose={onSkip}
+      contentStyle={[
+        styles.postPublishProofSheet,
+        {
+          backgroundColor: theme.semantic.color.surface,
+          paddingBottom: Math.max(bottomInset + 16, 24)
+        },
+        theme.semantic.shadow.overlay
+      ]}
+    >
+      <View style={[styles.sheetHandle, { backgroundColor: theme.semantic.color.borderStrong }]} />
+      <View style={[styles.proofSheetIcon, { backgroundColor: theme.semantic.color.surfaceMuted }]}>
+        <Check size={22} color={theme.semantic.color.primary} strokeWidth={2.5} />
       </View>
-    </Modal>
+      <View style={styles.proofSheetCopy}>
+        <ShoplyText variant="titleMd">게시 요청을 보냈어요</ShoplyText>
+        <ShoplyText variant="bodyMd" color="textMuted">
+          구매내역을 올리면 확인 뒤 구매인증을 표시해요.
+        </ShoplyText>
+      </View>
+      <View style={styles.footerActions}>
+        <Button
+          label="건너뛰기"
+          variant="secondary"
+          disabled={submitting}
+          onPress={onSkip}
+          style={{ flex: 1 }}
+        />
+        <Button
+          label="구매인증 추가"
+          size="lg"
+          loading={submitting}
+          icon={<Images size={17} color={theme.component.button.primary.text} />}
+          onPress={onSubmit}
+          style={{ flex: 1 }}
+        />
+      </View>
+    </KeyboardAwareBottomSheet>
   );
 }
 
@@ -4584,15 +4179,18 @@ const styles = StyleSheet.create({
   },
   mediaHeader: {
     alignItems: "center",
-    backgroundColor: "#050507",
+    backgroundColor: "rgba(5, 5, 7, 0.34)",
     flexDirection: "row",
     justifyContent: "space-between",
+    left: 0,
     paddingBottom: 8,
     paddingHorizontal: 14,
+    position: "absolute",
+    right: 0,
+    top: 0,
     zIndex: 20
   },
   mediaTopNextButton: {
-    backgroundColor: "rgba(98, 102, 241, 0.94)",
     minHeight: 34,
     minWidth: 58,
     paddingHorizontal: 8
@@ -4633,18 +4231,21 @@ const styles = StyleSheet.create({
   mediaCanvasSlot: {
     alignItems: "center",
     backgroundColor: "#050507",
-    flex: 1,
+    bottom: 0,
     justifyContent: "center",
+    left: 0,
     minHeight: 0,
     overflow: "hidden",
-    paddingVertical: 8
+    position: "absolute",
+    right: 0,
+    top: 0
   },
   mediaCanvasFrame: {
     backgroundColor: "#050507",
     overflow: "hidden"
   },
   mediaCanvasFrameFallback: {
-    aspectRatio: captureCanvasSize.width / captureCanvasSize.height,
+    aspectRatio: defaultReviewImageFrameSize.width / defaultReviewImageFrameSize.height,
     width: "100%"
   },
   editorVideoMuteButton: {
@@ -4662,10 +4263,15 @@ const styles = StyleSheet.create({
     top: 12
   },
   mediaBottomOverlay: {
-    backgroundColor: "#050507",
+    backgroundColor: "rgba(5, 5, 7, 0.76)",
+    bottom: 0,
     gap: 6,
+    left: 0,
     paddingHorizontal: mediaBottomHorizontalInset,
-    paddingTop: 4
+    paddingTop: 6,
+    position: "absolute",
+    right: 0,
+    zIndex: 20
   },
   cameraFallback: {
     alignItems: "center",
@@ -4830,57 +4436,6 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: "center"
   },
-  transformCaptureHost: {
-    height: captureCanvasSize.height,
-    left: -2400,
-    position: "absolute",
-    top: captureCanvasSize.height + 24,
-    width: captureCanvasSize.width
-  },
-  transformCaptureCanvas: {
-    backgroundColor: "#050507",
-    borderRadius: 0,
-    height: captureCanvasSize.height,
-    overflow: "hidden",
-    width: captureCanvasSize.width
-  },
-  captureVisualSticker: {
-    alignItems: "center",
-    justifyContent: "center",
-    overflow: "visible",
-    position: "absolute"
-  },
-  captureTextSticker: {
-    alignItems: "center",
-    borderRadius: 10,
-    justifyContent: "center",
-    paddingHorizontal: 6,
-    position: "absolute",
-    overflow: "visible"
-  },
-  captureTextStickerLabel: {
-    fontWeight: "800",
-    textAlign: "center",
-    textShadowColor: "rgba(0, 0, 0, 0.48)",
-    textShadowOffset: { width: 0, height: 1 },
-    textShadowRadius: 3
-  },
-  captureImageSticker: {
-    borderRadius: 10,
-    overflow: "hidden"
-  },
-  captureImageStickerAsset: {
-    height: "100%",
-    width: "100%"
-  },
-  captureEmojiStickerLabel: {
-    textAlign: "center"
-  },
-  captureArtworkSticker: {
-    height: "100%",
-    overflow: "visible",
-    width: "100%"
-  },
   stickerTray: {
     borderRadius: 14,
     overflow: "hidden",
@@ -4952,12 +4507,6 @@ const styles = StyleSheet.create({
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 2
   },
-  presetArtwork: {
-    alignItems: "center",
-    flex: 1,
-    justifyContent: "center",
-    overflow: "visible"
-  },
   presetArtworkLabelOverlay: {
     alignItems: "center",
     bottom: 0,
@@ -5005,18 +4554,6 @@ const styles = StyleSheet.create({
   overlayMutedText: {
     color: "white",
     opacity: 0.82
-  },
-  sheetRoot: {
-    flex: 1,
-    justifyContent: "flex-end"
-  },
-  sheetBackdrop: {
-    backgroundColor: "rgba(5, 5, 7, 0.42)",
-    bottom: 0,
-    left: 0,
-    position: "absolute",
-    right: 0,
-    top: 0
   },
   linkSheet: {
     borderTopLeftRadius: 22,

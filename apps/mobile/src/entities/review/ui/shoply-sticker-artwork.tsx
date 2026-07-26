@@ -1,4 +1,5 @@
-import { StyleSheet, View } from "react-native";
+import { type ReactNode, useState } from "react";
+import { type LayoutChangeEvent, StyleSheet, View } from "react-native";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
 import { ShoplyMonolithMark } from "@/shared/ui/brand";
 import type { ShoplyStickerArtworkVariant } from "../model/sticker-artwork";
@@ -10,17 +11,22 @@ interface ShoplyStickerArtworkProps {
   label: string;
 }
 
+const referenceSizeByVariant: Record<
+  ShoplyStickerArtworkVariant,
+  { width: number; height: number }
+> = {
+  shoply_stamp: { width: 86.4, height: 72 },
+  shoply_ticket: { width: 122.4, height: 42.75 },
+  shoply_tag: { width: 115.2, height: 42.75 }
+};
+
 export function ShoplyStickerArtwork({ variant, label }: ShoplyStickerArtworkProps) {
   const theme = useShoplyTheme();
   const displayLabel = label.trim() || "SHOPLY";
 
   if (variant === "shoply_stamp") {
     return (
-      <View
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
-        style={styles.frame}
-      >
+      <ScaledArtworkFrame variant={variant}>
         <View style={[styles.stampOffset, { backgroundColor: SHOPLY_STICKER_INK }]} />
         <View
           style={[
@@ -44,18 +50,14 @@ export function ShoplyStickerArtwork({ variant, label }: ShoplyStickerArtworkPro
             {displayLabel}
           </ShoplyText>
         </View>
-      </View>
+      </ScaledArtworkFrame>
     );
   }
 
   if (variant === "shoply_ticket") {
     return (
-      <View
-        accessibilityElementsHidden
-        importantForAccessibility="no-hide-descendants"
-        style={styles.frame}
-      >
-      <View style={[styles.ticketOffset, { backgroundColor: SHOPLY_STICKER_INK }]} />
+      <ScaledArtworkFrame variant={variant}>
+        <View style={[styles.ticketOffset, { backgroundColor: SHOPLY_STICKER_INK }]} />
         <View
           style={[
             styles.ticket,
@@ -79,16 +81,12 @@ export function ShoplyStickerArtwork({ variant, label }: ShoplyStickerArtworkPro
             {displayLabel}
           </ShoplyText>
         </View>
-      </View>
+      </ScaledArtworkFrame>
     );
   }
 
   return (
-    <View
-      accessibilityElementsHidden
-      importantForAccessibility="no-hide-descendants"
-      style={styles.frame}
-    >
+    <ScaledArtworkFrame variant={variant}>
       <View
         style={[
           styles.tag,
@@ -113,15 +111,49 @@ export function ShoplyStickerArtwork({ variant, label }: ShoplyStickerArtworkPro
           </ShoplyText>
           <View style={[styles.tagRule, { backgroundColor: theme.semantic.color.primary }]} />
         </View>
-        <View
-          style={[
-            styles.tagNotch,
-            {
-              backgroundColor: theme.semantic.color.background,
-              borderColor: theme.semantic.color.text
-            }
-          ]}
-        />
+      </View>
+    </ScaledArtworkFrame>
+  );
+}
+
+function ScaledArtworkFrame({
+  variant,
+  children
+}: {
+  variant: ShoplyStickerArtworkVariant;
+  children: ReactNode;
+}) {
+  const referenceSize = referenceSizeByVariant[variant];
+  const [layoutSize, setLayoutSize] = useState<{ width: number; height: number } | null>(null);
+  const scale = layoutSize
+    ? Math.min(layoutSize.width / referenceSize.width, layoutSize.height / referenceSize.height)
+    : 1;
+  const recordLayout = (event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout;
+    setLayoutSize((current) =>
+      current?.width === width && current.height === height ? current : { width, height }
+    );
+  };
+
+  return (
+    <View
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      onLayout={recordLayout}
+      style={styles.frame}
+    >
+      <View
+        style={[
+          styles.referenceFrame,
+          {
+            height: referenceSize.height,
+            opacity: layoutSize ? 1 : 0,
+            transform: [{ scale }],
+            width: referenceSize.width
+          }
+        ]}
+      >
+        {children}
       </View>
     </View>
   );
@@ -134,6 +166,11 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     overflow: "visible",
     width: "100%"
+  },
+  referenceFrame: {
+    alignItems: "center",
+    justifyContent: "center",
+    overflow: "visible"
   },
   inverseLabel: {
     color: "#FFFFFF",
@@ -187,16 +224,9 @@ const styles = StyleSheet.create({
   tagMark: {
     alignItems: "center",
     borderRadius: 7,
-    height: 34,
+    height: 24,
     justifyContent: "center",
-    width: 34
-  },
-  tagNotch: {
-    borderRadius: 999,
-    borderWidth: 2,
-    height: 14,
-    marginRight: -16,
-    width: 14
+    width: 24
   },
   tagRule: {
     height: 2,
@@ -220,7 +250,7 @@ const styles = StyleSheet.create({
   ticketMark: {
     alignItems: "center",
     justifyContent: "center",
-    width: 34
+    width: 28
   },
   ticketOffset: {
     borderRadius: 12,

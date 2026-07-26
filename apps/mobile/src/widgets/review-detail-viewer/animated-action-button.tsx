@@ -1,20 +1,23 @@
 import * as Haptics from "expo-haptics";
-import { ReactNode } from "react";
+import { ReactNode, useEffect, useRef } from "react";
 import { Pressable, StyleSheet } from "react-native";
 import Animated, {
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
+  withDelay,
   withSequence,
   withSpring,
   withTiming
 } from "react-native-reanimated";
-import { useShoplyTheme } from "@shoply/design-system";
 
 interface AnimatedActionButtonProps {
   icon: ReactNode;
   label: string;
   active?: boolean;
-  emphasis?: "default" | "primary";
+  accessibilitySelected?: boolean;
+  entranceActive?: boolean;
+  entranceDelay?: number;
   onPress?: () => void;
 }
 
@@ -22,51 +25,75 @@ export function AnimatedActionButton({
   icon,
   label,
   active = false,
-  emphasis = "default",
+  accessibilitySelected,
+  entranceActive = false,
+  entranceDelay = 0,
   onPress
 }: AnimatedActionButtonProps) {
-  const theme = useShoplyTheme();
+  const reduceMotion = useReducedMotion();
+  const hasAnimatedEntranceRef = useRef(false);
   const scale = useSharedValue(1);
   const rotate = useSharedValue(0);
+  const translateX = useSharedValue(0);
+
+  useEffect(() => {
+    if (!entranceActive || hasAnimatedEntranceRef.current) return;
+    hasAnimatedEntranceRef.current = true;
+    if (reduceMotion) return;
+
+    translateX.value = withDelay(
+      entranceDelay,
+      withSequence(
+        withTiming(-2.5, { duration: 45 }),
+        withTiming(2.5, { duration: 65 }),
+        withTiming(-1.5, { duration: 55 }),
+        withSpring(0, { damping: 20, stiffness: 450, mass: 0.45 })
+      )
+    );
+  }, [entranceActive, entranceDelay, reduceMotion, translateX]);
 
   const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }, { rotate: `${rotate.value}deg` }]
+    transform: [
+      { translateX: translateX.value },
+      { scale: scale.value },
+      { rotate: `${rotate.value}deg` }
+    ]
   }));
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={
+        accessibilitySelected === undefined ? undefined : { selected: accessibilitySelected }
+      }
+      onPressIn={() => {
+        if (!reduceMotion) {
+          scale.value = withTiming(0.92, { duration: 90 });
+        }
+      }}
+      onPressOut={() => {
+        if (!reduceMotion) {
+          scale.value = withSpring(1, {
+            damping: 14,
+            stiffness: 320,
+            mass: 0.6
+          });
+        }
+      }}
       onPress={() => {
-        scale.value = withSequence(
-          withTiming(0.84, { duration: 80 }),
-          withSpring(1.12, { damping: 8, stiffness: 280 }),
-          withSpring(1, { damping: 11, stiffness: 220 })
-        );
-        rotate.value = withSequence(withTiming(active ? -8 : 8, { duration: 70 }), withSpring(0));
+        if (!reduceMotion) {
+          rotate.value = withSequence(
+            withTiming(active ? -8 : 8, { duration: 70 }),
+            withSpring(0, { damping: 15, stiffness: 320, mass: 0.5 })
+          );
+        }
         void Haptics.selectionAsync();
         onPress?.();
       }}
       style={styles.wrap}
     >
-      <Animated.View
-        style={[
-          styles.circle,
-          {
-            backgroundColor:
-              emphasis === "primary"
-                ? theme.semantic.color.primary
-                : "rgba(5, 5, 7, 0.56)",
-            borderColor:
-              emphasis === "primary"
-                ? theme.semantic.color.primary
-                : "rgba(255, 255, 255, 0.2)"
-          },
-          animatedStyle
-        ]}
-      >
-        {icon}
-      </Animated.View>
+      <Animated.View style={[styles.iconFrame, animatedStyle]}>{icon}</Animated.View>
     </Pressable>
   );
 }
@@ -78,10 +105,9 @@ const styles = StyleSheet.create({
     minHeight: 44,
     minWidth: 44
   },
-  circle: {
+  iconFrame: {
     alignItems: "center",
     borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
     height: 42,
     justifyContent: "center",
     width: 42

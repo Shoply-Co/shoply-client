@@ -10,9 +10,7 @@ import {
 const mocks = vi.hoisted(() => ({
   apiRequest: vi.fn(),
   impactAsync: vi.fn(),
-  canOpenURL: vi.fn(),
-  openBrowserAsync: vi.fn(),
-  openURL: vi.fn()
+  openBrowserAsync: vi.fn()
 }));
 
 vi.mock("@/shared/api/client", () => ({
@@ -24,14 +22,9 @@ vi.mock("expo-haptics", () => ({
   impactAsync: mocks.impactAsync
 }));
 
-vi.mock("expo-linking", () => ({
-  canOpenURL: mocks.canOpenURL,
-  openURL: mocks.openURL
-}));
-
 vi.mock("expo-web-browser", () => ({
   openBrowserAsync: mocks.openBrowserAsync,
-  WebBrowserPresentationStyle: { PAGE_SHEET: "pageSheet" },
+  WebBrowserPresentationStyle: { FULL_SCREEN: "fullScreen" },
   WebBrowserResultType: {
     CANCEL: "cancel",
     DISMISS: "dismiss",
@@ -44,14 +37,10 @@ describe("openOutboundReviewLink", () => {
   beforeEach(() => {
     mocks.apiRequest.mockReset();
     mocks.impactAsync.mockReset();
-    mocks.canOpenURL.mockReset();
     mocks.openBrowserAsync.mockReset();
-    mocks.openURL.mockReset();
     mocks.apiRequest.mockResolvedValue(undefined);
     mocks.impactAsync.mockResolvedValue(undefined);
-    mocks.canOpenURL.mockResolvedValue(true);
     mocks.openBrowserAsync.mockResolvedValue({ type: "opened" });
-    mocks.openURL.mockResolvedValue(undefined);
   });
 
   it("does not track or open a placement whose destination URL is missing", async () => {
@@ -59,7 +48,6 @@ describe("openOutboundReviewLink", () => {
 
     expect(mocks.apiRequest).not.toHaveBeenCalled();
     expect(mocks.openBrowserAsync).not.toHaveBeenCalled();
-    expect(mocks.openURL).not.toHaveBeenCalled();
     expect(mocks.impactAsync).not.toHaveBeenCalled();
   });
 
@@ -72,7 +60,6 @@ describe("openOutboundReviewLink", () => {
     ).resolves.toBe(false);
     expect(mocks.apiRequest).not.toHaveBeenCalled();
     expect(mocks.openBrowserAsync).not.toHaveBeenCalled();
-    expect(mocks.openURL).not.toHaveBeenCalled();
   });
 
   it("tracks without blocking and opens a valid merchant URL inside the app", async () => {
@@ -85,13 +72,15 @@ describe("openOutboundReviewLink", () => {
       body: JSON.stringify({ sourceSurface: "review_detail" })
     });
     expect(mocks.openBrowserAsync).toHaveBeenCalledWith("https://shop.example.com/item", {
-      dismissButtonStyle: "close",
-      presentationStyle: "pageSheet"
+      createTask: false,
+      dismissButtonStyle: "done",
+      enableBarCollapsing: false,
+      presentationStyle: "fullScreen",
+      showTitle: false
     });
-    expect(mocks.openURL).not.toHaveBeenCalled();
   });
 
-  it("uses the parsed URL host and falls back to the operating-system URL handler", async () => {
+  it("uses the parsed URL host and never falls back to an external URL handler", async () => {
     expect(
       parseOutboundReviewDestination("https://actual.example.com/item")
     ).toEqual({
@@ -99,8 +88,6 @@ describe("openOutboundReviewLink", () => {
       hostname: "actual.example.com"
     });
     mocks.openBrowserAsync.mockRejectedValue(new Error("unsupported"));
-    mocks.canOpenURL.mockResolvedValue(true);
-    mocks.openURL.mockRejectedValue(new Error("unsupported"));
 
     await expect(
       openOutboundReviewLink(
@@ -110,8 +97,6 @@ describe("openOutboundReviewLink", () => {
         })
       )
     ).resolves.toBe(false);
-    expect(mocks.canOpenURL).toHaveBeenCalledWith("https://actual.example.com/item");
-    expect(mocks.openURL).toHaveBeenCalledWith("https://actual.example.com/item");
   });
 
   it("does not wait for click tracking before opening the merchant", async () => {

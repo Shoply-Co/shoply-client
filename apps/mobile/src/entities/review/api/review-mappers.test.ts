@@ -113,6 +113,41 @@ describe("mapApiReviewSummary", () => {
     });
   });
 
+  it("does not mount a native video player when a video row only points to image files", () => {
+    const review = {
+      id: "invalid-video-source-review",
+      author: { userId: "user-1", nickname: "shoply" },
+      categoryId: "category-1",
+      bodyPreview: "이미지 대표 미디어가 있는 리뷰예요.",
+      purchasePrice: 10000,
+      disclosureState: "none",
+      status: "published",
+      publishedAt: "2026-07-13T00:00:00.000Z",
+      metrics: {},
+      representativeMediaUrl: "https://cdn.example.com/review-cover.png",
+      media: [
+        {
+          id: "invalid-video-source",
+          mediaType: "video",
+          storageKey: "https://cdn.example.com/review-cover.png",
+          storageUrl: "https://cdn.example.com/review-cover.png",
+          thumbnailUrl: "https://cdn.example.com/review-cover.png",
+          sortOrder: 0,
+          status: "ready",
+          responsiveUrls: {
+            video: "https://cdn.example.com/review-cover.png"
+          }
+        }
+      ]
+    } as unknown as ApiReviewSummary;
+
+    const mapped = mapApiReviewSummary(review);
+
+    expect(mapped.media).toEqual([]);
+    expect(mapped.mediaType).toBe("image");
+    expect(mapped.mediaUrl).toBe("https://cdn.example.com/review-cover.png");
+  });
+
   it("keeps ready image media primary while an earlier video is still processing", () => {
     const review = {
       id: "review-2",
@@ -308,6 +343,130 @@ describe("mapApiReviewSummary", () => {
       })
     ]);
     expect(mapped.hasLinks).toBe(true);
+  });
+
+  it.each([
+    ["null", null],
+    ["undefined", undefined],
+    ["an empty string", ""],
+    ["a non-numeric string", "not-a-number"]
+  ])("uses visible default placement ratios when the API returns %s", (_label, ratioValue) => {
+    const review = {
+      id: `review-invalid-link-ratios-${_label}`,
+      author: { userId: "user-1", nickname: "shoply" },
+      categoryId: "category-1",
+      body: "이전 링크 스티커가 있는 리뷰예요.",
+      bodyPreview: "이전 링크 스티커가 있는 리뷰예요.",
+      purchasePrice: 10000,
+      disclosureState: "none",
+      status: "published",
+      metrics: {},
+      media: [
+        {
+          id: "media-1",
+          mediaType: "image",
+          storageKey: "https://cdn.example.com/review.jpg",
+          storageUrl: "https://cdn.example.com/review.jpg",
+          sortOrder: 0,
+          status: "ready"
+        }
+      ],
+      links: [
+        {
+          id: "link-1",
+          reviewId: "review-invalid-link-ratios",
+          mediaId: "media-1",
+          inputMethod: "media_sticker",
+          label: "상품 보기",
+          stickerType: "asset_cutout",
+          visualVariant: "shoply_ticket",
+          destination: null,
+          offer: null,
+          xRatio: ratioValue,
+          yRatio: ratioValue,
+          widthRatio: ratioValue,
+          heightRatio: ratioValue,
+          status: "active"
+        }
+      ]
+    } as unknown as ApiReviewDetail;
+
+    expect(mapApiReviewDetail(review).stickers[0]).toMatchObject({
+      xRatio: 0.52,
+      yRatio: 0.56,
+      widthRatio: 0.34,
+      heightRatio: 0.08
+    });
+  });
+
+  it("does not collapse a zero-sized legacy sticker to the minimum hit target", () => {
+    const review = {
+      id: "review-zero-sized-link",
+      author: { userId: "user-1", nickname: "shoply" },
+      categoryId: "category-1",
+      body: "크기가 없는 이전 링크 스티커예요.",
+      bodyPreview: "크기가 없는 이전 링크 스티커예요.",
+      purchasePrice: 10000,
+      disclosureState: "none",
+      status: "published",
+      metrics: {},
+      media: [],
+      links: [
+        {
+          id: "link-1",
+          reviewId: "review-zero-sized-link",
+          inputMethod: "direct_url",
+          label: "상품 보기",
+          stickerType: "button",
+          visualVariant: "pill",
+          xRatio: 0.5,
+          yRatio: 0.5,
+          widthRatio: 0,
+          heightRatio: 0,
+          status: "active"
+        }
+      ]
+    } as unknown as ApiReviewDetail;
+
+    expect(mapApiReviewDetail(review).stickers[0]).toMatchObject({
+      widthRatio: 0.34,
+      heightRatio: 0.08
+    });
+  });
+
+  it("preserves small positive sticker ratios authored by the editor", () => {
+    const review = {
+      id: "review-small-sticker",
+      author: { userId: "user-1", nickname: "shoply" },
+      categoryId: "category-1",
+      body: "기본 크기의 절반으로 줄인 스티커예요.",
+      bodyPreview: "기본 크기의 절반으로 줄인 스티커예요.",
+      purchasePrice: 10000,
+      disclosureState: "none",
+      status: "published",
+      metrics: {},
+      media: [],
+      links: [
+        {
+          id: "link-1",
+          reviewId: "review-small-sticker",
+          inputMethod: "media_sticker",
+          label: "PICK",
+          stickerType: "asset_cutout",
+          visualVariant: "arrow",
+          xRatio: 0.5,
+          yRatio: 0.5,
+          widthRatio: 0.1,
+          heightRatio: 0.037,
+          status: "active"
+        }
+      ]
+    } as unknown as ApiReviewDetail;
+
+    expect(mapApiReviewDetail(review).stickers[0]).toMatchObject({
+      widthRatio: 0.1,
+      heightRatio: 0.037
+    });
   });
 
   it.each([

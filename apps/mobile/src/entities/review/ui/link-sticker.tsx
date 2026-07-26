@@ -1,46 +1,55 @@
-import * as Haptics from "expo-haptics";
 import { Image as ExpoImage } from "expo-image";
 import { ExternalLink, Image as ImageIcon, Play, ShoppingBag } from "lucide-react-native";
-import { Pressable, StyleSheet, View } from "react-native";
-import Animated, {
-  useAnimatedStyle,
-  useSharedValue,
-  withSpring,
-  withTiming
-} from "react-native-reanimated";
-import Svg, { Circle, G, Path, Polygon, Rect, Text as SvgText } from "react-native-svg";
+import { type GestureResponderEvent, Pressable, StyleSheet, View } from "react-native";
 import { ShoplyText, useShoplyTheme } from "@shoply/design-system";
-import {
-  getStickerArtworkGeometry,
-  isShoplyStickerArtworkVariant,
-  type StickerArtworkVariant
-} from "../model/sticker-artwork";
-import { artworkLabelMetrics } from "../lib/sticker-label";
+import { getReviewStickerDisplaySize } from "../lib/sticker-display-size";
+import { type StickerArtworkVariant } from "../model/sticker-artwork";
+import { isReviewStickerArtwork, isReviewStickerBakedDecoration } from "../model/sticker-visual";
 import { ReviewLinkSticker } from "../model/types";
-import { ShoplyStickerArtwork } from "./shoply-sticker-artwork";
+import { ReviewStickerArtwork } from "./review-sticker-artwork";
 
 interface LinkStickerProps {
   sticker: ReviewLinkSticker;
   revealed: boolean;
+  frameWidth: number;
+  frameHeight: number;
+  visualAuthoredIntoMedia?: boolean;
   onPress: () => void;
 }
 
-export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
+export function LinkSticker({
+  sticker,
+  revealed,
+  frameWidth,
+  frameHeight,
+  visualAuthoredIntoMedia = false,
+  onPress
+}: LinkStickerProps) {
   const theme = useShoplyTheme();
-  const scale = useSharedValue(1);
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: scale.value }]
-  }));
 
-  const press = () => {
-    scale.value = withTiming(0.92, { duration: 80 }, () => {
-      scale.value = withSpring(1, { damping: 11, stiffness: 260 });
-    });
-    void Haptics.selectionAsync();
+  const press = (event: GestureResponderEvent) => {
+    event.stopPropagation();
     onPress();
   };
 
   if (!revealed) return null;
+
+  const stickerDisplaySize = getReviewStickerDisplaySize({
+    frameWidth,
+    frameHeight,
+    widthRatio: sticker.widthRatio,
+    heightRatio: sticker.heightRatio,
+    label: sticker.label,
+    stickerType: sticker.type,
+    visualVariant: sticker.visualVariant,
+    emoji: sticker.emoji
+  });
+  const placementStyle = {
+    left: stickerOriginPixels(sticker.xRatio, frameWidth, stickerDisplaySize.width),
+    top: stickerOriginPixels(sticker.yRatio, frameHeight, stickerDisplaySize.height),
+    width: stickerDisplaySize.width,
+    height: stickerDisplaySize.height
+  };
 
   if (sticker.type === "hotspot_dot") {
     return (
@@ -51,28 +60,30 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
         style={[
           styles.hotspot,
           {
-            left: `${sticker.xRatio * 100}%`,
-            top: `${sticker.yRatio * 100}%`,
-            transform: [{ translateX: -21 }, { translateY: -21 }],
+            ...placementStyle,
             borderColor: theme.component.sticker.uploadedStroke,
             backgroundColor: theme.component.sticker.hotspot
           }
         ]}
       >
-        <Animated.View style={animatedStyle}>
-          <ShoppingBag size={15} color="white" />
-        </Animated.View>
+        <ShoppingBag size={15} color="white" />
       </Pressable>
     );
   }
 
   const isEmoji = sticker.visualVariant === "emoji" || Boolean(sticker.emoji);
   const isText = sticker.type === "text";
-  const isArtwork =
-    sticker.type === "asset_cutout" &&
-    Boolean(sticker.visualVariant) &&
-    sticker.visualVariant !== "pill" &&
-    sticker.visualVariant !== "emoji";
+  const isArtwork = isReviewStickerArtwork({
+    stickerType: sticker.type,
+    visualVariant: sticker.visualVariant,
+    emoji: sticker.emoji
+  });
+  const isButtonSticker = sticker.type === "button" && !isArtwork && !isEmoji;
+  const buttonContentScale = isButtonSticker ? Math.min(1, stickerDisplaySize.height / 44) : 1;
+  const emojiFontSize = Math.max(
+    1,
+    Math.min(stickerDisplaySize.width, stickerDisplaySize.height) * 0.82
+  );
   const StickerIcon =
     sticker.type === "uploaded_video"
       ? Play
@@ -82,8 +93,27 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
           ? ShoppingBag
           : ExternalLink;
   const isAssetImage = sticker.type === "uploaded_image" && Boolean(sticker.assetUrl);
-  const stickerWidthRatio = clampedStickerRatio(sticker.widthRatio);
-  const stickerHeightRatio = clampedStickerRatio(sticker.heightRatio);
+
+  // Text and emoji are authored into the canonical 4:5 image at publish time. Keep
+  // one transparent link target here instead of drawing a second, drifting visual.
+  if (
+    visualAuthoredIntoMedia &&
+    isReviewStickerBakedDecoration({
+      stickerType: sticker.type,
+      visualVariant: sticker.visualVariant,
+      emoji: sticker.emoji
+    })
+  ) {
+    return (
+      <Pressable
+        accessibilityRole="link"
+        accessibilityLabel={`${sticker.label || sticker.merchantName} 상품 링크 열기`}
+        hitSlop={10}
+        onPress={press}
+        style={[styles.bakedDecorationTarget, placementStyle]}
+      />
+    );
+  }
 
   return (
     <Pressable
@@ -94,16 +124,15 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
       style={[
         styles.buttonSticker,
         {
-          left: stickerOriginPercent(sticker.xRatio, stickerWidthRatio),
-          top: stickerOriginPercent(sticker.yRatio, stickerHeightRatio),
-          width: `${stickerWidthRatio * 100}%`,
-          height: `${stickerHeightRatio * 100}%`,
+          ...placementStyle,
           backgroundColor:
             isArtwork || isEmoji || isAssetImage
               ? "transparent"
               : isText
                 ? "rgba(255, 255, 255, 0.92)"
-                : theme.component.sticker.buttonBackground,
+                : isButtonSticker
+                  ? theme.semantic.color.primary
+                  : theme.component.sticker.buttonBackground,
           borderColor: isArtwork || isEmoji ? "transparent" : theme.component.sticker.uploadedStroke
         },
         isAssetImage || isText ? theme.semantic.shadow.overlay : null,
@@ -112,12 +141,17 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
         isAssetImage ? styles.imageStickerClean : null
       ]}
     >
-      <Animated.View
+      <View
         style={[
           styles.buttonInner,
+          isButtonSticker
+            ? {
+                gap: 7 * buttonContentScale,
+                paddingHorizontal: 8 * buttonContentScale
+              }
+            : null,
           isAssetImage || isArtwork || isEmoji ? styles.visualButtonInner : null,
-          isText ? styles.textButtonInner : null,
-          animatedStyle
+          isText ? styles.textButtonInner : null
         ]}
       >
         {isAssetImage ? (
@@ -142,11 +176,15 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
             ) : null}
           </>
         ) : isEmoji ? (
-          <ShoplyText variant="titleLg" numberOfLines={1}>
+          <ShoplyText
+            variant="titleLg"
+            numberOfLines={1}
+            style={{ fontSize: emojiFontSize, lineHeight: emojiFontSize * 1.08 }}
+          >
             {sticker.emoji ?? sticker.label}
           </ShoplyText>
         ) : isArtwork && sticker.visualVariant ? (
-          <StickerArtwork
+          <ReviewStickerArtwork
             variant={sticker.visualVariant as StickerArtworkVariant}
             label={sticker.label}
           />
@@ -156,163 +194,48 @@ export function LinkSticker({ sticker, revealed, onPress }: LinkStickerProps) {
           </ShoplyText>
         ) : (
           <>
-            <StickerIcon size={15} color={theme.component.sticker.buttonText} />
+            <StickerIcon
+              size={16 * buttonContentScale}
+              color={
+                isButtonSticker
+                  ? theme.semantic.color.textInverse
+                  : theme.component.sticker.buttonText
+              }
+            />
             <ShoplyText
               variant="labelMd"
-              style={{ color: theme.component.sticker.buttonText }}
+              adjustsFontSizeToFit
+              minimumFontScale={0.4}
+              style={[
+                {
+                  color: isButtonSticker
+                    ? theme.semantic.color.textInverse
+                    : theme.component.sticker.buttonText
+                },
+                isButtonSticker
+                  ? {
+                      fontSize: 14 * buttonContentScale,
+                      lineHeight: 20 * buttonContentScale
+                    }
+                  : null
+              ]}
               numberOfLines={1}
             >
               {sticker.label}
             </ShoplyText>
           </>
         )}
-      </Animated.View>
+      </View>
     </Pressable>
   );
 }
 
-function stickerOriginPercent(centerRatio: number, sizeRatio: number): `${number}%` {
-  const max = Math.max(0, 1 - sizeRatio);
-  return `${Math.min(max, Math.max(0, centerRatio - sizeRatio / 2)) * 100}%`;
-}
-
-function clampedStickerRatio(value: number) {
-  return Math.min(1, Math.max(0.04, value));
-}
-
-function StickerArtwork({ variant, label }: { variant: StickerArtworkVariant; label: string }) {
-  if (isShoplyStickerArtworkVariant(variant)) {
-    return <ShoplyStickerArtwork variant={variant} label={label} />;
-  }
-
-  const geometry = getStickerArtworkGeometry(variant);
-  const textColor = variant === "chrome" ? "#080B12" : "#FFFFFF";
-  const labelBackground =
-    variant === "chrome" ? "rgba(255, 255, 255, 0.72)" : "rgba(5, 5, 7, 0.44)";
-
-  return (
-    <View style={styles.artStickerContent}>
-      <Svg width="100%" height="100%" viewBox={geometry.viewBox} style={StyleSheet.absoluteFill}>
-        {variant === "spark" ? (
-          <Polygon
-            points="70,5 82,31 111,25 91,47 109,73 78,61 55,84 56,54 27,40 57,34"
-            fill="#FFD84D"
-            stroke="#16171C"
-            strokeWidth="6"
-            strokeLinejoin="round"
-          />
-        ) : variant === "cart" ? (
-          <G>
-            <Circle cx="70" cy="46" r="38" fill="#FFFFFF" />
-            <Circle cx="68" cy="43" r="31" fill="#F8FAFC" />
-            <Circle cx="68" cy="43" r="25" fill="#FDE047" />
-            <Path
-              d="M50 33h7l4 19h23l6-14H62"
-              stroke="#101318"
-              strokeWidth="7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              fill="none"
-            />
-            <Circle cx="65" cy="62" r="4.5" fill="#101318" />
-            <Circle cx="82" cy="62" r="4.5" fill="#101318" />
-          </G>
-        ) : variant === "bag" ? (
-          <G>
-            <Path
-              d="M24 27c0-8 7-14 15-14h60c8 0 15 6 15 14v42c0 8-7 14-15 14H39c-8 0-15-6-15-14V27Z"
-              fill="#FFFFFF"
-            />
-            <Path d="M34 25h57l-4 50H27l7-50Z" fill="#55E2B2" />
-            <Path d="M88 25h19l9 48H86l2-48Z" fill="#7C3AED" />
-            <Path d="M52 32c0-17 34-17 34 0" stroke="#0B0B0F" strokeWidth="7" fill="none" />
-          </G>
-        ) : variant === "arrow" ? (
-          <G>
-            <Path d="M12 39 39 16h47l19 14 15 14-28 30H39L12 58Z" fill="#FFFFFF" />
-            <Path d="M16 37 43 17h37l33 25-32 28H42L16 53Z" fill="#0F7BFF" />
-            <Circle cx="41" cy="45" r="9" fill="#FFFFFF" />
-          </G>
-        ) : variant === "chrome" ? (
-          <G>
-            <Rect x="12" y="20" width="116" height="52" rx="26" fill="#FFFFFF" />
-            <Path d="M22 52c17-18 48-26 90-23" stroke="#B9C4FF" strokeWidth="12" opacity="0.8" />
-          </G>
-        ) : variant === "ribbon" ? (
-          <G>
-            <Path d="M17 25h94l12 21-12 21H17l14-21Z" fill="#FFFFFF" />
-            <Path d="M25 29h81l10 17-10 17H25l12-17Z" fill="#14B8A6" />
-          </G>
-        ) : variant === "badge" ? (
-          <G>
-            <Circle cx="70" cy="46" r="38" fill="#FFFFFF" />
-            <Circle cx="70" cy="46" r="31" fill="#111827" />
-            <Path d="M70 16 80 36l22 3-16 16 4 22-20-10-20 10 4-22-16-16 22-3Z" fill="#F97316" />
-          </G>
-        ) : variant === "pointer" ? (
-          <G>
-            <Path d="M18 23h72c12 0 22 10 22 22s-10 22-22 22H18l22-22Z" fill="#FFFFFF" />
-            <Path d="M28 29h58c9 0 17 7 17 16S95 61 86 61H28l18-16Z" fill="#8B5CF6" />
-          </G>
-        ) : (
-          <G>
-            <Polygon
-              points="70,6 83,25 105,15 111,37 132,43 113,58 119,80 94,75 77,88 64,68 40,82 42,58 12,53 36,37 29,18 55,25"
-              fill="#FFFFFF"
-            />
-            <Polygon
-              points="69,10 81,28 100,20 105,40 124,45 107,58 112,76 90,71 77,84 64,64 43,77 45,57 17,51 41,37 35,20 57,29"
-              fill="#FF5F57"
-            />
-          </G>
-        )}
-        {variant === "spark" ? null : (
-          <SvgArtworkLabel
-            label={label}
-            backgroundColor={labelBackground}
-            textColor={textColor}
-            maxWidth={geometry.labelMaxWidth}
-          />
-        )}
-      </Svg>
-    </View>
-  );
-}
-
-function SvgArtworkLabel({
-  label,
-  backgroundColor,
-  textColor,
-  maxWidth
-}: {
-  label: string;
-  backgroundColor: string;
-  textColor: string;
-  maxWidth: number;
-}) {
-  const metrics = artworkLabelMetrics(label, 13.5, maxWidth);
-
-  return (
-    <G pointerEvents="none">
-      <Rect
-        x={(140 - metrics.width) / 2}
-        y={35}
-        width={metrics.width}
-        height={22}
-        rx={11}
-        fill={backgroundColor}
-      />
-      <SvgText
-        x={70}
-        y={46 + metrics.fontSize * 0.36}
-        fill={textColor}
-        fontSize={metrics.fontSize}
-        fontWeight="800"
-        textAnchor="middle"
-      >
-        {metrics.text}
-      </SvgText>
-    </G>
+function stickerOriginPixels(centerRatio: number, frameLength: number, stickerLength: number) {
+  const safeFrameLength = Number.isFinite(frameLength) && frameLength > 0 ? frameLength : 1;
+  const safeCenterRatio = Number.isFinite(centerRatio) ? centerRatio : 0.5;
+  return Math.min(
+    Math.max(0, safeFrameLength - stickerLength),
+    Math.max(0, safeCenterRatio * safeFrameLength - stickerLength / 2)
   );
 }
 
@@ -320,7 +243,7 @@ const styles = StyleSheet.create({
   buttonSticker: {
     alignItems: "center",
     borderRadius: 999,
-    borderWidth: 2,
+    borderWidth: 0,
     justifyContent: "center",
     position: "absolute"
   },
@@ -328,10 +251,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     bottom: 0,
     flexDirection: "row",
-    gap: 6,
+    gap: 7,
     justifyContent: "center",
     left: 0,
-    paddingHorizontal: 12,
+    paddingHorizontal: 8,
     position: "absolute",
     right: 0,
     top: 0
@@ -342,17 +265,15 @@ const styles = StyleSheet.create({
   textButtonInner: {
     paddingHorizontal: 8
   },
+  bakedDecorationTarget: {
+    backgroundColor: "transparent",
+    position: "absolute"
+  },
   artSticker: {
     borderRadius: 0,
     borderWidth: 0,
     overflow: "visible",
     paddingHorizontal: 0
-  },
-  artStickerContent: {
-    alignItems: "center",
-    flex: 1,
-    justifyContent: "center",
-    overflow: "visible"
   },
   stickerLabelOverlay: {
     alignItems: "center",
@@ -400,9 +321,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     borderRadius: 999,
     borderWidth: 2,
-    height: 42,
     justifyContent: "center",
-    position: "absolute",
-    width: 42
+    position: "absolute"
   }
 });

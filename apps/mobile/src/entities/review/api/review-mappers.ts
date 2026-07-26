@@ -160,18 +160,18 @@ function mapApiReviewMedia(media: ApiReviewMedia[]): ReviewMediaItem[] {
         thumbnailUrl
       );
       const videoUrl = firstNonEmptyString(
-        storageUrl,
-        responsiveUrls.video_1080p,
-        responsiveUrls.video_720p,
-        responsiveUrls.video,
+        videoSourceCandidate(storageUrl),
+        videoSourceCandidate(responsiveUrls.video_1080p),
+        videoSourceCandidate(responsiveUrls.video_720p),
+        videoSourceCandidate(responsiveUrls.video),
         directVideoUrl
       );
       const previewVideoUrl =
         mediaType === "video"
           ? firstNonEmptyString(
-              responsiveUrls.video_720p,
-              responsiveUrls.video,
-              responsiveUrls.video_1080p,
+              videoSourceCandidate(responsiveUrls.video_720p),
+              videoSourceCandidate(responsiveUrls.video),
+              videoSourceCandidate(responsiveUrls.video_1080p),
               videoUrl
             )
           : undefined;
@@ -203,6 +203,10 @@ function normalizeMediaType(value?: string | null): ReviewMediaItem["mediaType"]
   if (value === "video") return "video";
   if (value === "image") return "image";
   return undefined;
+}
+
+function videoSourceCandidate(value?: string | null) {
+  return value && !isLikelyImageUrl(value) ? value : undefined;
 }
 
 function inferMediaTypeFromUrl(value: string): ReviewMediaItem["mediaType"] {
@@ -286,8 +290,8 @@ function mapApiReviewLink(link: ApiReviewLink): ReviewLinkSticker | null {
     url,
     xRatio: normalizedRatio(link.xRatio, 0.52),
     yRatio: normalizedRatio(link.yRatio, 0.56),
-    widthRatio: normalizedRatio(link.widthRatio, 0.34, 0.04),
-    heightRatio: normalizedRatio(link.heightRatio, 0.08, 0.04),
+    widthRatio: normalizedRatio(link.widthRatio, 0.34, { fallbackWhenNonPositive: true }),
+    heightRatio: normalizedRatio(link.heightRatio, 0.08, { fallbackWhenNonPositive: true }),
     type: stickerType,
     visualVariant: normalizeVisualVariant(link.visualVariant),
     emoji: link.emoji ?? undefined,
@@ -296,10 +300,18 @@ function mapApiReviewLink(link: ApiReviewLink): ReviewLinkSticker | null {
   };
 }
 
-function normalizedRatio(value: number | string | null | undefined, fallback: number, minimum = 0) {
+function normalizedRatio(
+  value: number | string | null | undefined,
+  fallback: number,
+  options: { fallbackWhenNonPositive?: boolean } = {}
+) {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === "string" && !value.trim()) return fallback;
+
   const ratio = Number(value);
   if (!Number.isFinite(ratio)) return fallback;
-  return Math.max(minimum, Math.min(1, ratio));
+  if (options.fallbackWhenNonPositive && ratio <= 0) return fallback;
+  return Math.max(0, Math.min(1, ratio));
 }
 
 function domainFromUrl(value: string) {

@@ -4,11 +4,11 @@ import {
   BottomSheetScrollView,
   type BottomSheetBackdropProps
 } from "@gorhom/bottom-sheet";
-import { FlashList } from "@shopify/flash-list";
+import { FlashList, type FlashListProps, type ViewToken } from "@shopify/flash-list";
 import { useEvent, useEventListener } from "expo";
 import { Image as ExpoImage } from "expo-image";
 import * as Haptics from "expo-haptics";
-import { router, useIsFocused } from "expo-router";
+import { router, useIsFocused, useNavigation } from "expo-router";
 import { VideoView, useVideoPlayer } from "expo-video";
 import { StatusBar } from "expo-status-bar";
 import {
@@ -30,27 +30,28 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   AppState,
+  BackHandler,
   Dimensions,
   InteractionManager,
   Modal,
-  Pressable,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Platform,
+  Pressable,
   ScrollView,
   Share,
   StyleSheet,
   View
 } from "react-native";
-import Animated, { FadeIn, FadeOut, ReduceMotion } from "react-native-reanimated";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { Button, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
 import { useSession } from "@/app/providers/session-provider";
 import {
-  buildOutboundReviewConfirmation,
   openOutboundReviewLink,
   resolveOutboundReviewDestination
 } from "@/features/outbound-link-open";
 import { ReviewOwnerActionsModal, reviewOwnedByUser } from "@/features/review-owner-actions";
+import { createRecentlyViewedReviewBuffer } from "@/features/review-recently-viewed";
 import {
   buildGalleryInteractionEvent,
   buildMediaConsumptionEvent,
@@ -62,6 +63,7 @@ import {
 } from "@/features/event-capture";
 import {
   DisclosureBadge,
+  getReviewStickerDisplaySize,
   getReviewDetailFeedContext,
   LinkSticker,
   PurchaseVerificationBadge,
@@ -84,20 +86,31 @@ import type {
 import { queryClient } from "@/shared/api/query-client";
 import { displayNickname } from "@/shared/lib/identity";
 import { formatWon } from "@/shared/lib/money";
-import { ShoplySpark } from "@/shared/ui/brand";
 import { ProfileAvatarFallback } from "@/shared/ui/profile-avatar-fallback";
 import { AnimatedActionButton } from "./animated-action-button";
+import { OutboundLinkConfirmationSheet } from "./outbound-link-confirmation-sheet";
+import { REVIEW_ACTION_GROUP_VERTICAL_OFFSET, ReviewActionGroup } from "./review-action-group";
 import {
   createStableMediaFrameResolver,
+  fitMediaFrameToRenderedStickerBounds,
   getImmersiveMediaFrame,
-  getVideoBackdropUrl,
+  getMediaDisplayDimensions,
   type MediaFrame
 } from "./media-layout";
 import {
   areLinksRevealedForMedia,
-  revealLinksForMedia,
+  linkRevealHintLabel,
+  shouldShowLinkRevealHint,
+  toggleLinksForMedia,
   type LinkRevealTarget
 } from "./link-reveal-state";
+import {
+  equalStringSets,
+  resolveDirectionalViewportResidency,
+  resolveViewportDirection,
+  resolveVisiblePageIndexes,
+  type VideoViewportDirection
+} from "./video-viewport";
 
 interface ReviewDetailViewerProps {
   reviewId?: string;
@@ -105,28 +118,52 @@ interface ReviewDetailViewerProps {
   reviewIds?: string[];
   reviewSummaries?: ReviewSummary[];
   sourceSurfaceOverride?: string;
+  onBack: () => void;
 }
 
 const screen = Dimensions.get("window");
-const DETAIL_ACTION_BUTTON_HIT_SIZE = 44;
-const DETAIL_ACTION_BUTTON_GAP = 2;
 const DETAIL_VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 51, minimumViewTime: 0 };
+const DETAIL_VIDEO_VIEWABILITY_CONFIG = { itemVisiblePercentThreshold: 1, minimumViewTime: 0 };
+const DETAIL_VIDEO_EXIT_FRAME_RETENTION_MS = 200;
 const DETAIL_ACTION_ICON_SIZE = 21;
-const DETAIL_ACTION_BUTTON_COUNT = 4;
-const DETAIL_ACTION_STACK_HEIGHT =
-  DETAIL_ACTION_BUTTON_HIT_SIZE * DETAIL_ACTION_BUTTON_COUNT +
-  DETAIL_ACTION_BUTTON_GAP * (DETAIL_ACTION_BUTTON_COUNT - 1);
-const DETAIL_ACTION_STACK_TOP = Math.round(
-  Math.max(156, screen.height * 0.5 - DETAIL_ACTION_STACK_HEIGHT / 2)
-);
-const DETAIL_MUTE_BUTTON_TOP = Math.round(Math.max(104, DETAIL_ACTION_STACK_TOP - 54));
+
+function triggerSelectionHaptic() {
+  try {
+    void Haptics.selectionAsync().catch(() => undefined);
+  } catch {
+    // Haptics are optional and must never interrupt review interactions.
+  }
+}
+
+type OutboundLinkDialog =
+  | {
+      kind: "confirmation";
+      reviewId: string;
+      sticker: ReviewLinkSticker;
+      productName: string;
+      merchantName: string;
+      hostname: string;
+      disclosureLabel: string;
+      mediaId?: string;
+      previousVideoPauseOverride?: boolean;
+      opening: boolean;
+      errorMessage?: string;
+    }
+  | {
+      kind: "notice";
+      title: string;
+      description: string;
+      mediaId?: string;
+      previousVideoPauseOverride?: boolean;
+    };
 
 export function ReviewDetailViewer({
   reviewId,
   feedKey,
   reviewIds = [],
   reviewSummaries = [],
-  sourceSurfaceOverride
+  sourceSurfaceOverride,
+  onBack
 }: ReviewDetailViewerProps) {
   const theme = useShoplyTheme();
   const detailBackground = "#000000";
@@ -134,6 +171,7 @@ export function ReviewDetailViewer({
   const detailBorder = "rgba(255, 255, 255, 0.2)";
   const detailText = theme.semantic.color.textInverse;
   const screenIsFocused = useIsFocused();
+  const navigation = useNavigation();
   const { user } = useSession();
   const bodySheetRef = useRef<BottomSheetModal>(null);
   const feedContext = useMemo(() => getReviewDetailFeedContext(feedKey), [feedKey]);
@@ -266,21 +304,50 @@ export function ReviewDetailViewer({
     if (index >= 0) return index;
     return Math.min(feedContext?.initialIndex ?? 0, data.length - 1);
   }, [data, feedContext?.initialIndex, feedContext?.selectedReviewId, reviewId]);
+  const actionGroupEntranceReviewId =
+    reviewId ?? feedContext?.selectedReviewId ?? data[initialScrollIndex]?.id;
+  const [viewportVisibleReviewIds, setViewportVisibleReviewIds] = useState<ReadonlySet<string>>(
+    () => {
+      const initialReviewId = data[initialScrollIndex]?.id;
+      return initialReviewId ? new Set([initialReviewId]) : new Set();
+    }
+  );
+  const [verticalVideoDirection, setVerticalVideoDirection] =
+    useState<VideoViewportDirection>("forward");
+  const verticalVideoDirectionRef = useRef<VideoViewportDirection>("forward");
   const [linkRevealTarget, setLinkRevealTarget] = useState<LinkRevealTarget | null>(null);
+  const linkRevealTargetRef = useRef<LinkRevealTarget | null>(null);
   const [mediaIndexByReviewId, setMediaIndexByReviewId] = useState<Record<string, number>>({});
   const [activityOverride, setActivityOverride] = useState<
     Record<string, { liked?: boolean; saved?: boolean }>
   >({});
   const [mutedByMediaId, setMutedByMediaId] = useState<Record<string, boolean>>({});
   const [pausedByMediaId, setPausedByMediaId] = useState<Record<string, boolean>>({});
+  const [measuredImageDimensions, setMeasuredImageDimensions] = useState<
+    Record<string, { width: number; height: number }>
+  >({});
+  const [outboundLinkDialog, setOutboundLinkDialog] = useState<OutboundLinkDialog | null>(null);
+  const outboundLinkDialogActiveRef = useRef(false);
+  const outboundLinkRequestIdRef = useRef(0);
+  const viewerMountedRef = useRef(true);
+  const screenIsFocusedRef = useRef(screenIsFocused);
+  const lastVerticalOffsetRef = useRef(initialScrollIndex * screen.height);
   const stableMediaFrameResolverRef = useRef(createStableMediaFrameResolver(screen));
+  const actionGroupEntranceStartedRef = useRef(false);
   const [reportingReview, setReportingReview] = useState<ReviewSummary | null>(null);
   const [ownerActionReview, setOwnerActionReview] = useState<ReviewSummary | null>(null);
   const [readingReview, setReadingReview] = useState<ReviewSummary | null>(null);
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [appIsActive, setAppIsActive] = useState(AppState.currentState === "active");
   const recordedReviewViewIdsRef = useRef(new Set<string>());
+  const recentlyViewedBufferRef = useRef(createRecentlyViewedReviewBuffer());
   const viewerIsActive = appIsActive && screenIsFocused;
+  const viewerPlaybackActive =
+    viewerIsActive &&
+    !outboundLinkDialog &&
+    !reportingReview &&
+    !ownerActionReview &&
+    !readingReview;
   const readingReviewQuery = useReviewDetail(readingReview?.id);
   const sheetReview = readingReviewQuery.data ?? readingReview;
   const bodySheetSnapPoints = useMemo(() => ["42%", "76%"], []);
@@ -298,13 +365,37 @@ export function ReviewDetailViewer({
     (isMagazineFeed ? "magazine_detail" : (feedContext?.source ?? "review_detail"));
   const defaultVideoPaused = feedContext?.autoPlayVideo === false;
   const getStableMediaFrame = useCallback(
-    (reviewId: string, media: ReviewMediaItem) =>
-      stableMediaFrameResolverRef.current({
+    (reviewId: string, media: ReviewMediaItem) => {
+      const frameKey = `${reviewId}:${media.id}`;
+      const measured = measuredImageDimensions[frameKey];
+      const displayDimensions = getMediaDisplayDimensions(media, measured);
+
+      return stableMediaFrameResolverRef.current({
         ...media,
-        cacheKey: `${reviewId}:${media.id}`
-      }),
+        width: displayDimensions.width,
+        height: displayDimensions.height,
+        cacheKey: frameKey
+      });
+    },
+    [measuredImageDimensions]
+  );
+  const recordImageDimensions = useCallback(
+    (reviewId: string, mediaId: string, width: number, height: number) => {
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        return;
+      }
+      const frameKey = `${reviewId}:${mediaId}`;
+      setMeasuredImageDimensions((current) => {
+        const previous = current[frameKey];
+        if (previous?.width === width && previous.height === height) return current;
+        return { ...current, [frameKey]: { width, height } };
+      });
+    },
     []
   );
+  const markActionGroupEntranceStarted = useCallback(() => {
+    actionGroupEntranceStartedRef.current = true;
+  }, []);
   const sheetReviewId = sheetReview?.id;
   const captureBodyConsumptionStage = useCallback(
     (stage: ConsumptionStage, activeMs: number, scrollDepth?: number) => {
@@ -326,6 +417,26 @@ export function ReviewDetailViewer({
     () => data.find((review) => review.id === activeReviewId),
     [activeReviewId, data]
   );
+  const visibleReviewIdsForCurrentFeed = useMemo(() => {
+    const currentReviewIds = new Set(data.map((review) => review.id));
+    if ([...viewportVisibleReviewIds].some((id) => currentReviewIds.has(id))) {
+      return viewportVisibleReviewIds;
+    }
+    const fallbackReviewId =
+      (activeReviewId && currentReviewIds.has(activeReviewId) ? activeReviewId : undefined) ??
+      data[initialScrollIndex]?.id;
+    return fallbackReviewId ? new Set([fallbackReviewId]) : new Set<string>();
+  }, [activeReviewId, data, initialScrollIndex, viewportVisibleReviewIds]);
+  const verticalVideoResidency = useMemo(
+    () =>
+      resolveDirectionalViewportResidency({
+        itemIds: data.map((review) => review.id),
+        visibleItemIds: visibleReviewIdsForCurrentFeed,
+        direction: verticalVideoDirection,
+        prewarmItemCount: 1
+      }),
+    [data, verticalVideoDirection, visibleReviewIdsForCurrentFeed]
+  );
   const activeReviewMedia = useMemo(() => {
     if (!activeReview) return undefined;
     const media = reviewMediaForDisplay(activeReview);
@@ -335,27 +446,66 @@ export function ReviewDetailViewer({
   }, [activeReview, mediaIndexByReviewId]);
 
   useEffect(() => {
+    screenIsFocusedRef.current = screenIsFocused;
+  }, [screenIsFocused]);
+
+  useEffect(() => {
+    if (Platform.OS !== "android" || !screenIsFocused) return;
+
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (outboundLinkDialog || ownerActionReview) return false;
+      if (reportingReview) {
+        setReportingReview(null);
+        return true;
+      }
+      if (readingReview) {
+        bodySheetRef.current?.dismiss();
+        setReadingReview(null);
+        return true;
+      }
+
+      onBack();
+      return true;
+    });
+
+    return () => subscription.remove();
+  }, [
+    onBack,
+    outboundLinkDialog,
+    ownerActionReview,
+    readingReview,
+    reportingReview,
+    screenIsFocused
+  ]);
+
+  useEffect(() => {
+    viewerMountedRef.current = true;
+    return () => {
+      viewerMountedRef.current = false;
+      outboundLinkRequestIdRef.current += 1;
+      outboundLinkDialogActiveRef.current = false;
+      InteractionManager.runAfterInteractions(() => {
+        if (viewerMountedRef.current) return;
+        recentlyViewedBufferRef.current.flush();
+      });
+    };
+  }, []);
+
+  useEffect(
+    () =>
+      navigation.addListener("beforeRemove", () => {
+        recentlyViewedBufferRef.current.flush();
+      }),
+    [navigation]
+  );
+
+  useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) =>
       setAppIsActive(state === "active")
     );
     return () => subscription.remove();
   }, []);
 
-  useEffect(() => {
-    if (viewerIsActive) return;
-    setPausedByMediaId((current) => {
-      let changed = false;
-      const next = { ...current };
-      for (const review of data) {
-        for (const media of reviewMediaForDisplay(review)) {
-          if (media.mediaType !== "video" || current[media.id] === true) continue;
-          next[media.id] = true;
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-  }, [data, viewerIsActive]);
   const renderSheetBackdrop = useCallback(
     (props: BottomSheetBackdropProps) => (
       <BottomSheetBackdrop
@@ -368,20 +518,61 @@ export function ReviewDetailViewer({
     ),
     []
   );
-  const handleViewableReviewsChanged = useCallback(
-    ({
-      viewableItems
-    }: {
-      viewableItems: Array<{ isViewable?: boolean; item: ReviewSummary }>;
-    }) => {
+  const handleActiveReviewChanged = useCallback(
+    ({ viewableItems }: { viewableItems: ViewToken<ReviewSummary>[] }) => {
       const nextReview = viewableItems.find((entry) => entry.isViewable)?.item;
       if (nextReview?.id) setActiveReviewId(nextReview.id);
     },
     []
   );
+  const handleVideoViewportReviewsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: ViewToken<ReviewSummary>[] }) => {
+      const nextVisibleReviewIds = new Set(
+        viewableItems.flatMap((entry) => (entry.isViewable && entry.item.id ? [entry.item.id] : []))
+      );
+      // Full-height pages are contiguous, so an empty callback is a transient
+      // recycle measurement rather than a real gap in the viewport.
+      if (!nextVisibleReviewIds.size) return;
+      setViewportVisibleReviewIds((current) =>
+        equalStringSets(current, nextVisibleReviewIds) ? current : nextVisibleReviewIds
+      );
+    },
+    []
+  );
+  const handleVerticalScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const nextOffset = event.nativeEvent.contentOffset.y;
+    const previousOffset = lastVerticalOffsetRef.current;
+    lastVerticalOffsetRef.current = nextOffset;
+    const nextDirection = resolveViewportDirection(
+      previousOffset,
+      nextOffset,
+      verticalVideoDirectionRef.current
+    );
+    if (nextDirection === verticalVideoDirectionRef.current) return;
+    verticalVideoDirectionRef.current = nextDirection;
+    setVerticalVideoDirection(nextDirection);
+  }, []);
+  const detailViewabilityConfigCallbackPairs = useMemo<
+    NonNullable<FlashListProps<ReviewSummary>["viewabilityConfigCallbackPairs"]>
+  >(
+    () => [
+      {
+        viewabilityConfig: DETAIL_VIEWABILITY_CONFIG,
+        onViewableItemsChanged: handleActiveReviewChanged
+      },
+      {
+        viewabilityConfig: DETAIL_VIDEO_VIEWABILITY_CONFIG,
+        onViewableItemsChanged: handleVideoViewportReviewsChanged
+      }
+    ],
+    [handleActiveReviewChanged, handleVideoViewportReviewsChanged]
+  );
 
   useEffect(() => {
     if (!activeReview || !viewerIsActive) return;
+    if (user) {
+      recentlyViewedBufferRef.current.stage(user.id, activeReview);
+    }
     if (!recordedReviewViewIdsRef.current.has(activeReview.id)) {
       recordedReviewViewIdsRef.current.add(activeReview.id);
       void recordReviewView(activeReview.id, sourceSurface)
@@ -483,9 +674,14 @@ export function ReviewDetailViewer({
     void refetchFeed();
   };
 
-  const reveal = useCallback(
+  const toggleReveal = useCallback(
     (review: ReviewSummary, mediaId: string) => {
-      setLinkRevealTarget(revealLinksForMedia(review.id, mediaId));
+      const nextTarget = toggleLinksForMedia(linkRevealTargetRef.current, review.id, mediaId);
+      linkRevealTargetRef.current = nextTarget;
+      setLinkRevealTarget(nextTarget);
+      triggerSelectionHaptic();
+      if (!nextTarget) return;
+
       captureActionEventsQuietly([
         {
           eventType: "link_revealed",
@@ -495,7 +691,6 @@ export function ReviewDetailViewer({
           sourceSurface
         }
       ]);
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     },
     [sourceSurface]
   );
@@ -523,17 +718,16 @@ export function ReviewDetailViewer({
           })
         );
       }
-      void Haptics.selectionAsync();
+      triggerSelectionHaptic();
     },
     [data, mediaIndexByReviewId, sourceSurface]
   );
 
-  const toggleVideoMuted = useCallback((mediaId: string) => {
+  const toggleVideoMuted = useCallback((mediaId: string, defaultMuted: boolean) => {
     setMutedByMediaId((state) => ({
       ...state,
-      [mediaId]: !(state[mediaId] ?? true)
+      [mediaId]: !(state[mediaId] ?? defaultMuted)
     }));
-    void Haptics.selectionAsync();
   }, []);
 
   const toggleVideoPlayback = useCallback(
@@ -542,7 +736,6 @@ export function ReviewDetailViewer({
         ...state,
         [mediaId]: !(state[mediaId] ?? defaultVideoPaused)
       }));
-      void Haptics.selectionAsync();
     },
     [defaultVideoPaused]
   );
@@ -564,7 +757,7 @@ export function ReviewDetailViewer({
 
   const openBodySheet = useCallback((review: ReviewSummary) => {
     setReadingReview(review);
-    void Haptics.selectionAsync();
+    triggerSelectionHaptic();
   }, []);
 
   useEffect(() => {
@@ -664,71 +857,139 @@ export function ReviewDetailViewer({
   );
 
   const openSticker = useCallback(
-    (review: ReviewSummary, sticker: ReviewLinkSticker) => {
+    (review: ReviewSummary, sticker: ReviewLinkSticker, media?: ReviewMediaItem) => {
+      if (outboundLinkDialogActiveRef.current) return;
+      outboundLinkDialogActiveRef.current = true;
+
+      const mediaId = media?.mediaType === "video" ? media.id : undefined;
+      const previousVideoPauseOverride = mediaId ? pausedByMediaId[mediaId] : undefined;
+      if (mediaId) {
+        setPausedByMediaId((state) => ({ ...state, [mediaId]: true }));
+      }
+
       if (sticker.status === "blocked") {
-        Alert.alert(
-          "열 수 없는 상품 링크예요",
-          "안전 확인에서 차단된 구매처 링크라 외부 이동을 제공하지 않습니다."
-        );
+        setOutboundLinkDialog({
+          kind: "notice",
+          title: "열 수 없는 상품 링크예요",
+          description: "안전 확인에서 차단된 구매처 링크라 외부 이동을 제공하지 않습니다.",
+          mediaId,
+          previousVideoPauseOverride
+        });
         return;
       }
       const destination = resolveOutboundReviewDestination(sticker);
       if (!destination) {
-        Alert.alert(
-          "열 수 없는 상품 링크예요",
-          "스티커는 저장되어 있지만 안전하게 열 수 있는 구매처 주소가 아직 준비되지 않았어요."
-        );
+        setOutboundLinkDialog({
+          kind: "notice",
+          title: "열 수 없는 상품 링크예요",
+          description:
+            "스티커는 저장되어 있지만 안전하게 열 수 있는 구매처 주소가 아직 준비되지 않았어요.",
+          mediaId,
+          previousVideoPauseOverride
+        });
         return;
       }
-      const confirmation = buildOutboundReviewConfirmation({
+
+      setOutboundLinkDialog({
+        kind: "confirmation",
+        reviewId: review.id,
+        sticker,
+        productName: review.productName,
         merchantName: sticker.merchantName,
         hostname: destination.hostname,
-        disclosureLabel: outboundDisclosureLabel(review.disclosureState)
+        disclosureLabel: outboundDisclosureLabel(review.disclosureState),
+        mediaId,
+        previousVideoPauseOverride,
+        opening: false
       });
-      Alert.alert("외부 링크로 이동할까요?", confirmation, [
-        { text: "취소", style: "cancel" },
-        {
-          text: "이동",
-          onPress: () => {
-            captureActionEventsQuietly([
-              {
-                eventType: "link_open_confirmed",
-                targetType: "review_link",
-                targetId: sticker.id,
-                reviewId: review.id,
-                linkId: sticker.id,
-                sourceSurface
-              }
-            ]);
-            if (activeReviewMedia?.mediaType === "video") {
-              setPausedByMediaId((state) => ({
-                ...state,
-                [activeReviewMedia.id]: true
-              }));
-            }
-            InteractionManager.runAfterInteractions(() => {
-              void openOutboundReviewLink(sticker)
-                .then((opened) => {
-                  if (!opened) {
-                    Alert.alert(
-                      "상품 링크를 열지 못했어요",
-                      "구매처 주소를 다시 확인하거나 잠시 후 다시 시도해주세요."
-                    );
-                  }
-                })
-                .catch(() => {
-                  Alert.alert(
-                    "상품 링크를 열지 못했어요",
-                    "구매처 주소를 다시 확인하거나 잠시 후 다시 시도해주세요."
-                  );
-                });
-            });
-          }
-        }
-      ]);
     },
-    [activeReviewMedia, sourceSurface]
+    [pausedByMediaId]
   );
+
+  const restoreOutboundVideoState = useCallback((dialog: OutboundLinkDialog) => {
+    const mediaId = dialog.mediaId;
+    if (!mediaId) return;
+    const previousPauseOverride = dialog.previousVideoPauseOverride;
+    setPausedByMediaId((state) => {
+      const next = { ...state };
+      if (previousPauseOverride === undefined) {
+        delete next[mediaId];
+      } else {
+        next[mediaId] = previousPauseOverride;
+      }
+      return next;
+    });
+  }, []);
+
+  const closeOutboundLinkDialog = useCallback(() => {
+    const dialog = outboundLinkDialog;
+    outboundLinkRequestIdRef.current += 1;
+    if (dialog) restoreOutboundVideoState(dialog);
+    outboundLinkDialogActiveRef.current = false;
+    setOutboundLinkDialog(null);
+  }, [outboundLinkDialog, restoreOutboundVideoState]);
+
+  const confirmOutboundLink = useCallback(() => {
+    if (!outboundLinkDialog || outboundLinkDialog.kind !== "confirmation") return;
+    if (outboundLinkDialog.opening) return;
+
+    const dialog = outboundLinkDialog;
+    setOutboundLinkDialog({ ...dialog, opening: true, errorMessage: undefined });
+    captureActionEventsQuietly([
+      {
+        eventType: "link_open_confirmed",
+        targetType: "review_link",
+        targetId: dialog.sticker.id,
+        reviewId: dialog.reviewId,
+        linkId: dialog.sticker.id,
+        sourceSurface
+      }
+    ]);
+
+    const requestId = ++outboundLinkRequestIdRef.current;
+    if (!screenIsFocusedRef.current) {
+      setOutboundLinkDialog({ ...dialog, opening: false });
+      return;
+    }
+
+    void openOutboundReviewLink(dialog.sticker)
+      .then((opened) => {
+        if (requestId !== outboundLinkRequestIdRef.current || !viewerMountedRef.current) {
+          return;
+        }
+        if (opened) {
+          restoreOutboundVideoState(dialog);
+          outboundLinkDialogActiveRef.current = false;
+          setOutboundLinkDialog(null);
+          return;
+        }
+        setOutboundLinkDialog((current) =>
+          current?.kind === "confirmation" && current.sticker.id === dialog.sticker.id
+            ? {
+                ...current,
+                opening: false,
+                errorMessage:
+                  "상품 링크를 열지 못했어요. 구매처 주소를 확인하거나 다시 시도해주세요."
+              }
+            : current
+        );
+      })
+      .catch(() => {
+        if (requestId !== outboundLinkRequestIdRef.current || !viewerMountedRef.current) {
+          return;
+        }
+        setOutboundLinkDialog((current) =>
+          current?.kind === "confirmation" && current.sticker.id === dialog.sticker.id
+            ? {
+                ...current,
+                opening: false,
+                errorMessage:
+                  "상품 링크를 열지 못했어요. 구매처 주소를 확인하거나 다시 시도해주세요."
+              }
+            : current
+        );
+      });
+  }, [outboundLinkDialog, restoreOutboundVideoState, sourceSurface]);
 
   const reportReview = useCallback(
     (review: ReviewSummary) => {
@@ -773,7 +1034,7 @@ export function ReviewDetailViewer({
       <View style={[styles.loadingDetailScreen, { backgroundColor: detailBackground }]}>
         <DetailSkeleton />
         <View style={styles.fixedBackButton}>
-          <BackIconButton />
+          <BackIconButton onPress={onBack} />
         </View>
       </View>
     );
@@ -785,7 +1046,7 @@ export function ReviewDetailViewer({
         <View style={[styles.loadingDetailScreen, { backgroundColor: detailBackground }]}>
           <DetailSkeleton />
           <View style={styles.fixedBackButton}>
-            <BackIconButton />
+            <BackIconButton onPress={onBack} />
           </View>
         </View>
       );
@@ -794,7 +1055,7 @@ export function ReviewDetailViewer({
     return (
       <View style={[styles.emptyScreen, { backgroundColor: detailBackground }]}>
         <StatusBar style="light" />
-        <BackIconButton />
+        <BackIconButton onPress={onBack} />
         <ImageIcon size={36} color="rgba(255, 255, 255, 0.72)" />
         <ShoplyText variant="titleMd" align="center" style={{ color: detailText }}>
           {hasBlockingError ? "리뷰를 불러오지 못했어요" : "리뷰가 아직 없어요"}
@@ -810,440 +1071,560 @@ export function ReviewDetailViewer({
   }
 
   return (
-    <Animated.View style={{ flex: 1, backgroundColor: detailBackground }}>
-      <StatusBar style="light" />
-      <FlashList
-        key={`review-detail-${feedContext?.key ?? reviewId ?? "feed"}`}
-        data={data}
-        keyExtractor={(item) => item.id}
-        decelerationRate="fast"
-        disableIntervalMomentum
-        drawDistance={screen.height * 3}
-        getItemType={() => "review-detail-page"}
-        initialScrollIndex={initialScrollIndex}
-        maxItemsInRecyclePool={8}
-        pagingEnabled
-        snapToAlignment="start"
-        snapToInterval={screen.height}
-        ListFooterComponent={isFetchingNextFeedPage ? <DetailFooterSkeleton /> : null}
-        onEndReached={() => {
-          if (hasNextFeedPage && !isFetchingNextFeedPage) {
-            void fetchNextFeedPage();
-          }
-        }}
-        onEndReachedThreshold={2.25}
-        onViewableItemsChanged={handleViewableReviewsChanged}
-        viewabilityConfig={DETAIL_VIEWABILITY_CONFIG}
-        showsVerticalScrollIndicator={false}
-        renderItem={({ item }) => {
-          const creatorLabel = displayNickname(item.creatorNickname) || null;
-          const mediaItems = reviewMediaForDisplay(item);
-          const activeMediaIndex = Math.min(
-            mediaIndexByReviewId[item.id] ?? 0,
-            Math.max(0, mediaItems.length - 1)
-          );
-          const activeMedia = mediaItems[activeMediaIndex];
-          const revealed = areLinksRevealedForMedia(linkRevealTarget, item.id, activeMedia?.id);
-          const activeMediaFrame = activeMedia
-            ? getStableMediaFrame(item.id, activeMedia)
-            : getImmersiveMediaFrame(undefined, screen);
-          const activeVideoMuted = activeMedia
-            ? (mutedByMediaId[activeMedia.id] ?? activeMedia.mutedByDefault ?? true)
-            : true;
-          const activeVideoPlaying = activeMedia
-            ? !(pausedByMediaId[activeMedia.id] ?? defaultVideoPaused)
-            : false;
-          const brandSummary = compactIdentitySummary(reviewBrandNames(item));
-          const isLiked = Boolean(activityOverride[item.id]?.liked ?? item.viewerActivity?.liked);
-          const isSaved = Boolean(activityOverride[item.id]?.saved ?? item.viewerActivity?.saved);
-          const viewerIsAuthor = reviewOwnedByUser(item, user?.id);
-          const visibleStickers = item.stickers.filter(
-            (sticker) => !sticker.mediaId || !activeMedia?.id || sticker.mediaId === activeMedia.id
-          );
+    <View style={{ flex: 1, backgroundColor: detailBackground }}>
+      <View
+        accessibilityElementsHidden={Boolean(outboundLinkDialog)}
+        importantForAccessibility={outboundLinkDialog ? "no-hide-descendants" : "auto"}
+        pointerEvents={outboundLinkDialog ? "none" : "auto"}
+        style={styles.viewerContent}
+      >
+        <StatusBar style="light" />
+        <FlashList
+          key={`review-detail-${feedContext?.key ?? reviewId ?? "feed"}`}
+          data={data}
+          keyExtractor={(item) => item.id}
+          decelerationRate="fast"
+          disableIntervalMomentum
+          drawDistance={screen.height * 3}
+          getItemType={() => "review-detail-page"}
+          initialScrollIndex={initialScrollIndex}
+          maxItemsInRecyclePool={8}
+          pagingEnabled
+          snapToAlignment="start"
+          snapToInterval={screen.height}
+          ListFooterComponent={isFetchingNextFeedPage ? <DetailFooterSkeleton /> : null}
+          onEndReached={() => {
+            if (hasNextFeedPage && !isFetchingNextFeedPage) {
+              void fetchNextFeedPage();
+            }
+          }}
+          onEndReachedThreshold={2.25}
+          onScroll={handleVerticalScroll}
+          scrollEventThrottle={16}
+          viewabilityConfigCallbackPairs={detailViewabilityConfigCallbackPairs}
+          showsVerticalScrollIndicator={false}
+          renderItem={({ item }) => {
+            const creatorLabel = displayNickname(item.creatorNickname) || null;
+            const mediaItems = reviewMediaForDisplay(item);
+            const activeMediaIndex = Math.min(
+              mediaIndexByReviewId[item.id] ?? 0,
+              Math.max(0, mediaItems.length - 1)
+            );
+            const activeMedia = mediaItems[activeMediaIndex];
+            const revealed = areLinksRevealedForMedia(linkRevealTarget, item.id, activeMedia?.id);
+            const stickersForMedia = (mediaId?: string) =>
+              item.stickers.filter(
+                (sticker) => !sticker.mediaId || !mediaId || sticker.mediaId === mediaId
+              );
+            const getItemMediaFrame = (nextReviewId: string, media: ReviewMediaItem) => {
+              const stableFrame = getStableMediaFrame(nextReviewId, media);
+              return media.mediaType === "image"
+                ? fitMediaFrameToRenderedStickerBounds(
+                    stableFrame,
+                    screen,
+                    stickersForMedia(media.id),
+                    (sticker, frame) =>
+                      getReviewStickerDisplaySize({
+                        frameWidth: frame.width,
+                        frameHeight: frame.height,
+                        widthRatio: sticker.widthRatio,
+                        heightRatio: sticker.heightRatio,
+                        label: sticker.label,
+                        stickerType: sticker.type,
+                        visualVariant: sticker.visualVariant,
+                        emoji: sticker.emoji
+                      })
+                  )
+                : stableFrame;
+            };
+            const activeMediaFrame = activeMedia
+              ? getItemMediaFrame(item.id, activeMedia)
+              : getImmersiveMediaFrame(undefined, screen);
+            const activeVideoMuted = activeMedia
+              ? (mutedByMediaId[activeMedia.id] ?? activeMedia.mutedByDefault ?? true)
+              : true;
+            const activeVideoPlaying = activeMedia
+              ? !(pausedByMediaId[activeMedia.id] ?? defaultVideoPaused)
+              : false;
+            const brandSummary = compactIdentitySummary(reviewBrandNames(item));
+            const isLiked = Boolean(activityOverride[item.id]?.liked ?? item.viewerActivity?.liked);
+            const isSaved = Boolean(activityOverride[item.id]?.saved ?? item.viewerActivity?.saved);
+            const viewerIsAuthor = reviewOwnedByUser(item, user?.id);
+            const visibleStickers = stickersForMedia(activeMedia?.id);
+            const showLinkRevealHint = shouldShowLinkRevealHint({
+              hasActiveMedia: Boolean(activeMedia),
+              hasReviewLinks: item.hasLinks,
+              resolvedStickerCount: item.stickers.length,
+              visibleStickerCount: visibleStickers.length
+            });
+            const linkHintLabel = linkRevealHintLabel(revealed);
+            const reviewInVideoViewport = verticalVideoResidency.visibleIds.has(item.id);
+            const reviewVideoMounted =
+              viewerIsActive && verticalVideoResidency.mountedIds.has(item.id);
+            const actionGroupEntranceActive =
+              !actionGroupEntranceStartedRef.current &&
+              item.id === actionGroupEntranceReviewId &&
+              item.id === activeReviewId &&
+              viewerIsActive;
 
-          return (
-            <View
-              style={[styles.page, { backgroundColor: detailBackground, height: screen.height }]}
-            >
-              <ReviewMediaCarousel
-                media={mediaItems}
-                activeIndex={activeMediaIndex}
-                mutedByMediaId={mutedByMediaId}
-                pausedByMediaId={pausedByMediaId}
-                defaultVideoPaused={defaultVideoPaused}
-                reviewId={item.id}
-                reviewActive={item.id === activeReviewId && viewerIsActive}
-                sourceSurface={sourceSurface}
-                getMediaFrame={getStableMediaFrame}
-                onReveal={(mediaId) => reveal(item, mediaId)}
-                onSelect={(index, action) => setReviewMediaIndex(item.id, index, action)}
-              />
-              {activeMedia?.mediaType === "video" ? (
-                <VideoMuteButton
-                  muted={activeVideoMuted}
-                  onPress={() => toggleVideoMuted(activeMedia.id)}
+            return (
+              <View
+                style={[styles.page, { backgroundColor: detailBackground, height: screen.height }]}
+              >
+                <ReviewMediaCarousel
+                  key={item.id}
+                  media={mediaItems}
+                  activeIndex={activeMediaIndex}
+                  mutedByMediaId={mutedByMediaId}
+                  pausedByMediaId={pausedByMediaId}
+                  defaultVideoPaused={defaultVideoPaused}
+                  reviewId={item.id}
+                  reviewInViewport={reviewInVideoViewport}
+                  reviewPlaybackActive={reviewInVideoViewport && viewerPlaybackActive}
+                  reviewConsumptionActive={item.id === activeReviewId && viewerPlaybackActive}
+                  reviewVideoMounted={reviewVideoMounted}
+                  sourceSurface={sourceSurface}
+                  getMediaFrame={getItemMediaFrame}
+                  onImageDimensionsChange={recordImageDimensions}
+                  canReveal={(mediaId) => stickersForMedia(mediaId).length > 0}
+                  onReveal={(mediaId) => {
+                    if (stickersForMedia(mediaId).length) toggleReveal(item, mediaId);
+                  }}
+                  onSelect={(index, action) => setReviewMediaIndex(item.id, index, action)}
                 />
-              ) : null}
-
-              {visibleStickers.length ? (
-                <View pointerEvents="box-none" style={[styles.stickerFrame, activeMediaFrame]}>
-                  {visibleStickers.map((sticker) => (
-                    <Animated.View
-                      key={sticker.id}
-                      entering={FadeIn.duration(180).reduceMotion(ReduceMotion.System)}
-                      exiting={FadeOut.duration(120).reduceMotion(ReduceMotion.System)}
-                      style={StyleSheet.absoluteFill}
-                      pointerEvents="box-none"
-                    >
+                {visibleStickers.length ? (
+                  <View pointerEvents="box-none" style={[styles.stickerFrame, activeMediaFrame]}>
+                    {visibleStickers.map((sticker) => (
                       <LinkSticker
+                        key={sticker.id}
                         sticker={sticker}
                         revealed={revealed}
-                        onPress={() => openSticker(item, sticker)}
+                        frameWidth={activeMediaFrame.width}
+                        frameHeight={activeMediaFrame.height}
+                        visualAuthoredIntoMedia={activeMedia?.mediaType === "image"}
+                        onPress={() => openSticker(item, sticker, activeMedia)}
                       />
-                    </Animated.View>
-                  ))}
-                </View>
-              ) : null}
-
-              {revealed && visibleStickers.length ? (
-                <Animated.View
-                  entering={FadeIn.duration(160).reduceMotion(ReduceMotion.System)}
-                  exiting={FadeOut.duration(120).reduceMotion(ReduceMotion.System)}
-                  style={[
-                    styles.revealHint,
-                    {
-                      backgroundColor: detailSurface,
-                      borderColor: detailBorder
-                    }
-                  ]}
-                >
-                  <ShoplySpark size={18} />
-                  <ShoplyText variant="caption" style={{ color: detailText }}>
-                    사진 속 상품 링크를 표시했어요
-                  </ShoplyText>
-                </Animated.View>
-              ) : null}
-
-              <MediaPagerControls
-                media={mediaItems}
-                activeIndex={activeMediaIndex}
-                onSelect={(index) => {
-                  if (index !== activeMediaIndex) {
-                    setReviewMediaIndex(item.id, index);
-                  }
-                }}
-              />
-              <DetailBottomScrim />
-
-              <View style={styles.actions}>
-                {activeMedia?.mediaType === "video" ? (
-                  <AnimatedActionButton
-                    label={activeVideoPlaying ? "영상 일시정지" : "영상 재생"}
-                    active={activeVideoPlaying}
-                    emphasis="primary"
-                    icon={
-                      activeVideoPlaying ? (
-                        <Pause size={DETAIL_ACTION_ICON_SIZE} color="white" fill="white" />
-                      ) : (
-                        <Play size={DETAIL_ACTION_ICON_SIZE} color="white" fill="white" />
-                      )
-                    }
-                    onPress={() => toggleVideoPlayback(activeMedia.id)}
-                  />
+                    ))}
+                  </View>
                 ) : null}
-                <AnimatedActionButton
-                  label="좋아요"
-                  active={isLiked}
-                  icon={
-                    <Heart
-                      size={DETAIL_ACTION_ICON_SIZE}
-                      color={detailText}
-                      fill={isLiked ? theme.semantic.color.reactionFill : "transparent"}
-                    />
-                  }
-                  onPress={() => toggleInteraction(item, "like")}
-                />
-                <AnimatedActionButton
-                  label="보관"
-                  active={isSaved}
-                  icon={
-                    <Bookmark
-                      size={DETAIL_ACTION_ICON_SIZE}
-                      color={detailText}
-                      fill={isSaved ? theme.semantic.color.primary : "transparent"}
-                    />
-                  }
-                  onPress={() => toggleInteraction(item, "save")}
-                />
-                <AnimatedActionButton
-                  label="공유"
-                  icon={<Share2 size={DETAIL_ACTION_ICON_SIZE} color={detailText} />}
-                  onPress={() => void shareReview(item)}
-                />
-              </View>
 
-              <View style={styles.bottomInfo}>
-                <View style={styles.creatorRow}>
+                {activeMedia && showLinkRevealHint ? (
                   <Pressable
-                    accessibilityRole="link"
-                    accessibilityLabel={
-                      creatorLabel ? `${creatorLabel} 프로필 보기` : "작성자 프로필 보기"
-                    }
-                    disabled={!item.authorId}
+                    accessibilityRole="button"
+                    accessibilityLabel={linkHintLabel}
                     onPress={(event) => {
                       event.stopPropagation();
-                      openCreatorProfile(item);
+                      toggleReveal(item, activeMedia.id);
                     }}
                     style={({ pressed }) => [
-                      styles.creatorProfileLink,
-                      { opacity: pressed ? 0.72 : 1 }
-                    ]}
-                  >
-                    <CreatorAvatar review={item} size="sm" inverse />
-                    {creatorLabel ? (
-                      <ShoplyText
-                        variant="labelLg"
-                        style={[styles.creatorHandleText, { color: detailText }]}
-                        numberOfLines={1}
-                      >
-                        {creatorLabel}
-                      </ShoplyText>
-                    ) : (
-                      <Skeleton
-                        width={104}
-                        height={18}
-                        radius={999}
-                        style={{ backgroundColor: "rgba(255, 255, 255, 0.24)" }}
-                      />
-                    )}
-                  </Pressable>
-                  <ShoplyText
-                    variant="titleMd"
-                    style={[styles.productTitle, { color: detailText }]}
-                    numberOfLines={1}
-                  >
-                    {item.productName}
-                  </ShoplyText>
-                </View>
-                <View style={styles.purchaseLine}>
-                  {brandSummary ? (
-                    <ShoplyText
-                      variant="caption"
-                      style={[styles.commerceText, { color: detailText }]}
-                      numberOfLines={1}
-                    >
-                      {brandSummary}
-                    </ShoplyText>
-                  ) : null}
-                  {brandSummary && item.price > 0 ? (
-                    <ShoplyText
-                      variant="caption"
-                      style={[styles.commerceDivider, { color: detailText }]}
-                    >
-                      ·
-                    </ShoplyText>
-                  ) : null}
-                  {item.price > 0 ? (
-                    <ShoplyText
-                      variant="labelMd"
-                      style={[styles.commercePrice, { color: detailText }]}
-                      numberOfLines={1}
-                    >
-                      {formatWon(item.price)}
-                    </ShoplyText>
-                  ) : null}
-                  <PurchaseVerificationBadge
-                    status={item.purchaseVerifiedStatus}
-                    viewerIsAuthor={viewerIsAuthor}
-                    inverse
-                    style={styles.purchaseVerificationBadge}
-                  />
-                  <DisclosureBadge state={item.disclosureState} compact inverse />
-                </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="리뷰 본문 보기"
-                  onPress={(event) => {
-                    event.stopPropagation();
-                    openBodySheet(item);
-                  }}
-                  style={({ pressed }) => [
-                    styles.bodyPreviewButton,
-                    { opacity: pressed ? 0.74 : 1 }
-                  ]}
-                >
-                  <ShoplyText
-                    variant="bodyMd"
-                    style={[styles.bodyPreviewText, { color: detailText }]}
-                    numberOfLines={1}
-                  >
-                    {item.body}
-                  </ShoplyText>
-                  <View
-                    style={[
-                      styles.bodyMoreButton,
+                      styles.linkRevealHint,
                       {
-                        backgroundColor: detailSurface,
-                        borderColor: detailBorder
+                        backgroundColor: pressed
+                          ? theme.component.button.onPrimary.pressedBackground
+                          : theme.component.button.onPrimary.background,
+                        borderColor: theme.component.button.onPrimary.border
                       }
                     ]}
                   >
-                    <MoreHorizontal size={17} color={detailText} />
+                    <ShoplyText
+                      variant="caption"
+                      style={{ color: theme.component.button.onPrimary.text }}
+                    >
+                      {linkHintLabel}
+                    </ShoplyText>
+                  </Pressable>
+                ) : null}
+
+                <MediaPagerControls
+                  media={mediaItems}
+                  activeIndex={activeMediaIndex}
+                  onSelect={(index) => {
+                    if (index !== activeMediaIndex) {
+                      setReviewMediaIndex(item.id, index);
+                    }
+                  }}
+                />
+                <DetailBottomScrim />
+
+                <ReviewActionGroup
+                  entranceActive={actionGroupEntranceActive}
+                  onEntranceStart={markActionGroupEntranceStarted}
+                >
+                  {activeMedia?.mediaType === "video" ? (
+                    <>
+                      <AnimatedActionButton
+                        label={activeVideoMuted ? "영상 소리 켜기" : "영상 음소거"}
+                        active={!activeVideoMuted}
+                        accessibilitySelected={!activeVideoMuted}
+                        entranceActive={actionGroupEntranceActive}
+                        entranceDelay={20}
+                        icon={
+                          activeVideoMuted ? (
+                            <VolumeX size={DETAIL_ACTION_ICON_SIZE} color="white" />
+                          ) : (
+                            <Volume2 size={DETAIL_ACTION_ICON_SIZE} color="white" />
+                          )
+                        }
+                        onPress={() =>
+                          toggleVideoMuted(activeMedia.id, activeMedia.mutedByDefault ?? true)
+                        }
+                      />
+                      <AnimatedActionButton
+                        label={activeVideoPlaying ? "영상 일시정지" : "영상 재생"}
+                        active={activeVideoPlaying}
+                        accessibilitySelected={activeVideoPlaying}
+                        entranceActive={actionGroupEntranceActive}
+                        entranceDelay={45}
+                        icon={
+                          activeVideoPlaying ? (
+                            <Pause size={DETAIL_ACTION_ICON_SIZE} color="white" fill="white" />
+                          ) : (
+                            <Play size={DETAIL_ACTION_ICON_SIZE} color="white" fill="white" />
+                          )
+                        }
+                        onPress={() => toggleVideoPlayback(activeMedia.id)}
+                      />
+                      <View pointerEvents="none" style={styles.actionDivider} />
+                    </>
+                  ) : null}
+                  <AnimatedActionButton
+                    label={isLiked ? "좋아요 취소" : "좋아요"}
+                    active={isLiked}
+                    accessibilitySelected={isLiked}
+                    entranceActive={actionGroupEntranceActive}
+                    entranceDelay={activeMedia?.mediaType === "video" ? 70 : 20}
+                    icon={
+                      <Heart
+                        size={DETAIL_ACTION_ICON_SIZE}
+                        color={detailText}
+                        fill={isLiked ? theme.semantic.color.reactionFill : "transparent"}
+                      />
+                    }
+                    onPress={() => toggleInteraction(item, "like")}
+                  />
+                  <AnimatedActionButton
+                    label={isSaved ? "보관 취소" : "보관"}
+                    active={isSaved}
+                    accessibilitySelected={isSaved}
+                    entranceActive={actionGroupEntranceActive}
+                    entranceDelay={activeMedia?.mediaType === "video" ? 95 : 45}
+                    icon={
+                      <Bookmark
+                        size={DETAIL_ACTION_ICON_SIZE}
+                        color={detailText}
+                        fill={isSaved ? theme.semantic.color.primary : "transparent"}
+                      />
+                    }
+                    onPress={() => toggleInteraction(item, "save")}
+                  />
+                  <AnimatedActionButton
+                    label="공유"
+                    entranceActive={actionGroupEntranceActive}
+                    entranceDelay={activeMedia?.mediaType === "video" ? 120 : 70}
+                    icon={<Share2 size={DETAIL_ACTION_ICON_SIZE} color={detailText} />}
+                    onPress={() => void shareReview(item)}
+                  />
+                </ReviewActionGroup>
+
+                <View style={styles.bottomInfo}>
+                  <View style={styles.creatorRow}>
+                    <Pressable
+                      accessibilityRole="link"
+                      accessibilityLabel={
+                        creatorLabel ? `${creatorLabel} 프로필 보기` : "작성자 프로필 보기"
+                      }
+                      disabled={!item.authorId}
+                      onPress={(event) => {
+                        event.stopPropagation();
+                        openCreatorProfile(item);
+                      }}
+                      style={({ pressed }) => [
+                        styles.creatorProfileLink,
+                        { opacity: pressed ? 0.72 : 1 }
+                      ]}
+                    >
+                      <CreatorAvatar review={item} size="sm" inverse />
+                      {creatorLabel ? (
+                        <ShoplyText
+                          variant="labelLg"
+                          style={[styles.creatorHandleText, { color: detailText }]}
+                          numberOfLines={1}
+                        >
+                          {creatorLabel}
+                        </ShoplyText>
+                      ) : (
+                        <Skeleton
+                          width={104}
+                          height={18}
+                          radius={999}
+                          style={{ backgroundColor: "rgba(255, 255, 255, 0.24)" }}
+                        />
+                      )}
+                    </Pressable>
                   </View>
-                </Pressable>
+                  <ShoplyText
+                    variant="titleMd"
+                    style={[styles.productTitle, { color: detailText }]}
+                    numberOfLines={2}
+                  >
+                    {item.productName}
+                  </ShoplyText>
+                  <View style={styles.purchaseLine}>
+                    {brandSummary ? (
+                      <ShoplyText
+                        variant="caption"
+                        style={[styles.commerceText, { color: detailText }]}
+                        numberOfLines={1}
+                      >
+                        {brandSummary}
+                      </ShoplyText>
+                    ) : null}
+                    {brandSummary && item.price > 0 ? (
+                      <ShoplyText
+                        variant="caption"
+                        style={[styles.commerceDivider, { color: detailText }]}
+                      >
+                        ·
+                      </ShoplyText>
+                    ) : null}
+                    {item.price > 0 ? (
+                      <ShoplyText
+                        variant="labelMd"
+                        style={[styles.commercePrice, { color: detailText }]}
+                        numberOfLines={1}
+                      >
+                        {formatWon(item.price)}
+                      </ShoplyText>
+                    ) : null}
+                    <PurchaseVerificationBadge
+                      status={item.purchaseVerifiedStatus}
+                      viewerIsAuthor={viewerIsAuthor}
+                      inverse
+                      style={styles.purchaseVerificationBadge}
+                    />
+                    <DisclosureBadge state={item.disclosureState} compact inverse />
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="리뷰 본문 보기"
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      openBodySheet(item);
+                    }}
+                    style={({ pressed }) => [
+                      styles.bodyPreviewButton,
+                      { opacity: pressed ? 0.74 : 1 }
+                    ]}
+                  >
+                    <ShoplyText
+                      variant="bodyMd"
+                      style={[styles.bodyPreviewText, { color: detailText }]}
+                      numberOfLines={1}
+                    >
+                      {item.body}
+                    </ShoplyText>
+                    <View
+                      style={[
+                        styles.bodyMoreButton,
+                        {
+                          backgroundColor: detailSurface,
+                          borderColor: detailBorder
+                        }
+                      ]}
+                    >
+                      <MoreHorizontal size={17} color={detailText} />
+                    </View>
+                  </Pressable>
+                </View>
               </View>
-            </View>
-          );
-        }}
-      />
+            );
+          }}
+        />
 
-      <View style={styles.fixedBackButton}>
-        <BackIconButton />
-      </View>
-
-      {activeReview ? (
-        <View style={styles.fixedMoreButton}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={
-              reviewOwnedByUser(activeReview, user?.id) ? "내 리뷰 관리" : "리뷰 더보기"
-            }
-            hitSlop={8}
-            onPress={() => {
-              if (reviewOwnedByUser(activeReview, user?.id)) {
-                setOwnerActionReview(activeReview);
-                void Haptics.selectionAsync();
-              } else {
-                reportReview(activeReview);
-              }
-            }}
-            style={({ pressed }) => [
-              styles.moreIconButton,
-              {
-                backgroundColor: detailSurface,
-                borderColor: detailBorder,
-                opacity: pressed ? 0.68 : 1
-              }
-            ]}
-          >
-            <MoreHorizontal size={23} color={detailText} />
-          </Pressable>
+        <View style={styles.fixedBackButton}>
+          <BackIconButton onPress={onBack} />
         </View>
-      ) : null}
 
-      <BottomSheetModal
-        ref={bodySheetRef}
-        snapPoints={bodySheetSnapPoints}
-        backdropComponent={renderSheetBackdrop}
-        backgroundStyle={{ backgroundColor: theme.semantic.color.surface }}
-        handleIndicatorStyle={{ backgroundColor: theme.semantic.color.borderStrong }}
-        onDismiss={() => setReadingReview(null)}
-      >
-        {sheetReview ? (
-          <ReviewBodySheetContent
-            review={sheetReview}
-            viewerIsAuthor={reviewOwnedByUser(sheetReview, user?.id)}
-            loadFailed={readingReviewQuery.isError}
-            onClose={() => bodySheetRef.current?.dismiss()}
-            onOpenCreator={openCreatorProfile}
-            onConsumptionStage={captureBodyConsumptionStage}
-          />
-        ) : null}
-      </BottomSheetModal>
-
-      <ReviewOwnerActionsModal
-        review={ownerActionReview}
-        visible={Boolean(ownerActionReview)}
-        onClose={() => setOwnerActionReview(null)}
-        onEdit={(targetReviewId) => {
-          setOwnerActionReview(null);
-          InteractionManager.runAfterInteractions(() => {
-            router.push({
-              pathname: "/review/[reviewId]/edit",
-              params: { reviewId: targetReviewId }
-            });
-          });
-        }}
-        onDeleted={() => {
-          setOwnerActionReview(null);
-          router.back();
-        }}
-      />
-
-      <Modal
-        visible={Boolean(reportingReview)}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setReportingReview(null)}
-      >
-        <Pressable style={styles.modalBackdrop} onPress={() => setReportingReview(null)} />
-        <View
-          style={[
-            styles.reportSheet,
-            { backgroundColor: theme.semantic.color.surface },
-            theme.semantic.shadow.overlay
-          ]}
-        >
-          <View style={styles.reportSheetHeader}>
-            <ShoplyText variant="titleMd">신고하기</ShoplyText>
+        {activeReview ? (
+          <View style={styles.fixedMoreButton}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="신고 닫기"
-              hitSlop={10}
-              onPress={() => setReportingReview(null)}
-              style={({ pressed }) => [styles.sheetCloseButton, { opacity: pressed ? 0.68 : 1 }]}
+              accessibilityLabel={
+                reviewOwnedByUser(activeReview, user?.id) ? "내 리뷰 관리" : "리뷰 더보기"
+              }
+              hitSlop={8}
+              onPress={() => {
+                if (reviewOwnedByUser(activeReview, user?.id)) {
+                  setOwnerActionReview(activeReview);
+                  triggerSelectionHaptic();
+                } else {
+                  reportReview(activeReview);
+                }
+              }}
+              style={({ pressed }) => [
+                styles.moreIconButton,
+                {
+                  backgroundColor: detailSurface,
+                  borderColor: detailBorder,
+                  opacity: pressed ? 0.68 : 1
+                }
+              ]}
             >
-              <X size={20} color={theme.semantic.color.text} />
+              <MoreHorizontal size={23} color={detailText} />
             </Pressable>
           </View>
-          <ScrollView
-            contentContainerStyle={styles.reportReasonList}
-            showsVerticalScrollIndicator={false}
+        ) : null}
+
+        <BottomSheetModal
+          ref={bodySheetRef}
+          snapPoints={bodySheetSnapPoints}
+          backdropComponent={renderSheetBackdrop}
+          backgroundStyle={{ backgroundColor: theme.semantic.color.surface }}
+          handleIndicatorStyle={{ backgroundColor: theme.semantic.color.borderStrong }}
+          onDismiss={() => setReadingReview(null)}
+        >
+          {sheetReview ? (
+            <ReviewBodySheetContent
+              review={sheetReview}
+              viewerIsAuthor={reviewOwnedByUser(sheetReview, user?.id)}
+              loadFailed={readingReviewQuery.isError}
+              onClose={() => bodySheetRef.current?.dismiss()}
+              onOpenCreator={openCreatorProfile}
+              onConsumptionStage={captureBodyConsumptionStage}
+            />
+          ) : null}
+        </BottomSheetModal>
+
+        <ReviewOwnerActionsModal
+          review={ownerActionReview}
+          visible={Boolean(ownerActionReview)}
+          onClose={() => setOwnerActionReview(null)}
+          onEdit={(targetReviewId) => {
+            setOwnerActionReview(null);
+            InteractionManager.runAfterInteractions(() => {
+              router.push({
+                pathname: "/review/[reviewId]/edit",
+                params: { reviewId: targetReviewId }
+              });
+            });
+          }}
+          onDeleted={() => {
+            setOwnerActionReview(null);
+            onBack();
+          }}
+        />
+
+        <Modal
+          visible={Boolean(reportingReview)}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setReportingReview(null)}
+        >
+          <Pressable style={styles.modalBackdrop} onPress={() => setReportingReview(null)} />
+          <View
+            style={[
+              styles.reportSheet,
+              { backgroundColor: theme.semantic.color.surface },
+              theme.semantic.shadow.overlay
+            ]}
           >
-            {(reportReasonsQuery.data?.length
-              ? reportReasonsQuery.data
-              : [{ code: "other", label: "기타" }]
-            ).map((reason) => (
+            <View style={styles.reportSheetHeader}>
+              <ShoplyText variant="titleMd">신고하기</ShoplyText>
               <Pressable
-                key={reason.code}
                 accessibilityRole="button"
-                disabled={reportSubmitting}
-                onPress={() => {
-                  void sendReport(reason.code);
-                }}
-                style={({ pressed }) => [
-                  styles.reportReasonRow,
-                  {
-                    backgroundColor: pressed ? theme.semantic.color.surfaceMuted : "transparent"
-                  }
-                ]}
+                accessibilityLabel="신고 닫기"
+                hitSlop={10}
+                onPress={() => setReportingReview(null)}
+                style={({ pressed }) => [styles.sheetCloseButton, { opacity: pressed ? 0.68 : 1 }]}
               >
-                <View style={styles.reportReasonCopy}>
-                  <ShoplyText variant="labelLg">{reason.label}</ShoplyText>
-                  {reason.description ? (
-                    <ShoplyText variant="caption" color="textMuted">
-                      {reason.description}
-                    </ShoplyText>
-                  ) : null}
-                </View>
-                <ChevronRight size={19} color={theme.semantic.color.textMuted} />
+                <X size={20} color={theme.semantic.color.text} />
               </Pressable>
-            ))}
-          </ScrollView>
-        </View>
-      </Modal>
-    </Animated.View>
+            </View>
+            <ScrollView
+              contentContainerStyle={styles.reportReasonList}
+              showsVerticalScrollIndicator={false}
+            >
+              {(reportReasonsQuery.data?.length
+                ? reportReasonsQuery.data
+                : [{ code: "other", label: "기타" }]
+              ).map((reason) => (
+                <Pressable
+                  key={reason.code}
+                  accessibilityRole="button"
+                  disabled={reportSubmitting}
+                  onPress={() => {
+                    void sendReport(reason.code);
+                  }}
+                  style={({ pressed }) => [
+                    styles.reportReasonRow,
+                    {
+                      backgroundColor: pressed ? theme.semantic.color.surfaceMuted : "transparent"
+                    }
+                  ]}
+                >
+                  <View style={styles.reportReasonCopy}>
+                    <ShoplyText variant="labelLg">{reason.label}</ShoplyText>
+                    {reason.description ? (
+                      <ShoplyText variant="caption" color="textMuted">
+                        {reason.description}
+                      </ShoplyText>
+                    ) : null}
+                  </View>
+                  <ChevronRight size={19} color={theme.semantic.color.textMuted} />
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
+        </Modal>
+      </View>
+
+      {outboundLinkDialog ? (
+        <OutboundLinkConfirmationSheet
+          title={
+            outboundLinkDialog.kind === "confirmation"
+              ? "외부 링크로 이동할까요?"
+              : outboundLinkDialog.title
+          }
+          description={
+            outboundLinkDialog.kind === "confirmation"
+              ? "구매처와 주소를 확인한 뒤 이동해주세요."
+              : outboundLinkDialog.description
+          }
+          productName={
+            outboundLinkDialog.kind === "confirmation" ? outboundLinkDialog.productName : undefined
+          }
+          merchantName={
+            outboundLinkDialog.kind === "confirmation" ? outboundLinkDialog.merchantName : undefined
+          }
+          hostname={
+            outboundLinkDialog.kind === "confirmation" ? outboundLinkDialog.hostname : undefined
+          }
+          disclosureLabel={
+            outboundLinkDialog.kind === "confirmation"
+              ? outboundLinkDialog.disclosureLabel
+              : undefined
+          }
+          errorMessage={
+            outboundLinkDialog.kind === "confirmation" ? outboundLinkDialog.errorMessage : undefined
+          }
+          canOpen={outboundLinkDialog.kind === "confirmation"}
+          opening={outboundLinkDialog.kind === "confirmation" && outboundLinkDialog.opening}
+          onClose={closeOutboundLinkDialog}
+          onOpen={confirmOutboundLink}
+        />
+      ) : null}
+    </View>
   );
 }
 
-function BackIconButton() {
+function BackIconButton({ onPress }: { onPress: () => void }) {
   const theme = useShoplyTheme();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel="뒤로가기"
       hitSlop={10}
-      onPress={() => router.back()}
+      onPress={onPress}
       style={({ pressed }) => [
         styles.backIconButton,
         {
@@ -1282,9 +1663,14 @@ function ReviewMediaCarousel({
   pausedByMediaId,
   defaultVideoPaused,
   reviewId,
-  reviewActive,
+  reviewInViewport,
+  reviewPlaybackActive,
+  reviewConsumptionActive,
+  reviewVideoMounted,
   sourceSurface,
   getMediaFrame,
+  onImageDimensionsChange,
+  canReveal,
   onReveal,
   onSelect
 }: {
@@ -1294,9 +1680,19 @@ function ReviewMediaCarousel({
   pausedByMediaId: Record<string, boolean>;
   defaultVideoPaused: boolean;
   reviewId: string;
-  reviewActive: boolean;
+  reviewInViewport: boolean;
+  reviewPlaybackActive: boolean;
+  reviewConsumptionActive: boolean;
+  reviewVideoMounted: boolean;
   sourceSurface: string;
   getMediaFrame: (reviewId: string, media: ReviewMediaItem) => MediaFrame;
+  onImageDimensionsChange: (
+    reviewId: string,
+    mediaId: string,
+    width: number,
+    height: number
+  ) => void;
+  canReveal: (mediaId: string) => boolean;
   onReveal: (mediaId: string) => void;
   onSelect: (index: number, action: "swipe" | "select") => void;
 }) {
@@ -1304,10 +1700,73 @@ function ReviewMediaCarousel({
   const mediaBackground = "#000000";
   const scrollRef = useRef<ScrollView>(null);
   const activeMedia = media[activeIndex] ?? media[0];
+  const [viewportVisibleMediaIds, setViewportVisibleMediaIds] = useState<ReadonlySet<string>>(() =>
+    activeMedia ? new Set([activeMedia.id]) : new Set()
+  );
+  const [horizontalVideoDirection, setHorizontalVideoDirection] =
+    useState<VideoViewportDirection>("forward");
+  const horizontalVideoDirectionRef = useRef<VideoViewportDirection>("forward");
+  const viewportVisibleMediaIdsRef = useRef(viewportVisibleMediaIds);
+  const lastHorizontalOffsetRef = useRef(activeIndex * screen.width);
+  const mediaIds = useMemo(() => media.map((item) => item.id), [media]);
+  const visibleMediaIdsForCurrentReview = useMemo(() => {
+    if ([...viewportVisibleMediaIds].some((id) => mediaIds.includes(id))) {
+      return viewportVisibleMediaIds;
+    }
+    return activeMedia ? new Set([activeMedia.id]) : new Set<string>();
+  }, [activeMedia, mediaIds, viewportVisibleMediaIds]);
+  const residencyVisibleMediaIds = useMemo(
+    () =>
+      reviewInViewport
+        ? visibleMediaIdsForCurrentReview
+        : activeMedia
+          ? new Set([activeMedia.id])
+          : new Set<string>(),
+    [activeMedia, reviewInViewport, visibleMediaIdsForCurrentReview]
+  );
+  const horizontalVideoResidency = useMemo(
+    () =>
+      resolveDirectionalViewportResidency({
+        itemIds: mediaIds,
+        visibleItemIds: residencyVisibleMediaIds,
+        direction: horizontalVideoDirection,
+        prewarmItemCount: reviewInViewport ? 1 : 0
+      }),
+    [horizontalVideoDirection, mediaIds, residencyVisibleMediaIds, reviewInViewport]
+  );
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ x: screen.width * activeIndex, animated: true });
   }, [activeIndex]);
+
+  const handleHorizontalScroll = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const nextOffset = event.nativeEvent.contentOffset.x;
+      const previousOffset = lastHorizontalOffsetRef.current;
+      lastHorizontalOffsetRef.current = nextOffset;
+      const nextDirection = resolveViewportDirection(
+        previousOffset,
+        nextOffset,
+        horizontalVideoDirectionRef.current
+      );
+      if (nextDirection !== horizontalVideoDirectionRef.current) {
+        horizontalVideoDirectionRef.current = nextDirection;
+        setHorizontalVideoDirection(nextDirection);
+      }
+
+      const nextVisibleMediaIds = new Set(
+        [...resolveVisiblePageIndexes(nextOffset, screen.width, media.length)].flatMap((index) => {
+          const mediaId = media[index]?.id;
+          return mediaId ? [mediaId] : [];
+        })
+      );
+      if (!nextVisibleMediaIds.size) return;
+      if (equalStringSets(viewportVisibleMediaIdsRef.current, nextVisibleMediaIds)) return;
+      viewportVisibleMediaIdsRef.current = nextVisibleMediaIds;
+      setViewportVisibleMediaIds(nextVisibleMediaIds);
+    },
+    [media]
+  );
 
   const handleMomentumEnd = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -1342,20 +1801,25 @@ function ReviewMediaCarousel({
         decelerationRate="fast"
         disableIntervalMomentum
         nestedScrollEnabled
+        onScroll={handleHorizontalScroll}
         onMomentumScrollEnd={handleMomentumEnd}
         scrollEventThrottle={16}
         showsHorizontalScrollIndicator={false}
         style={StyleSheet.absoluteFill}
       >
-        {media.map((item, index) => {
+        {media.map((item) => {
           const mediaFrame = getMediaFrame(reviewId, item);
+          const linkRevealAvailable = canReveal(item.id);
 
           return (
             <Pressable
               key={item.id}
-              accessibilityRole="button"
-              accessibilityLabel="미디어 태그 보기"
-              onPress={() => onReveal(item.id)}
+              accessible={linkRevealAvailable}
+              accessibilityRole={linkRevealAvailable ? "button" : undefined}
+              accessibilityLabel={
+                linkRevealAvailable ? "미디어 상품 링크 표시 또는 숨기기" : undefined
+              }
+              onPress={linkRevealAvailable ? () => onReveal(item.id) : undefined}
               style={[styles.mediaCarouselItem, { backgroundColor: mediaBackground }]}
             >
               <View style={[styles.mediaDisplayFrame, mediaFrame]}>
@@ -1363,9 +1827,15 @@ function ReviewMediaCarousel({
                   media={item}
                   muted={mutedByMediaId[item.id] ?? item.mutedByDefault ?? true}
                   playing={!(pausedByMediaId[item.id] ?? defaultVideoPaused)}
-                  active={reviewActive && index === activeIndex}
+                  active={reviewPlaybackActive && horizontalVideoResidency.visibleIds.has(item.id)}
+                  consumptionEnabled={reviewConsumptionActive && item.id === activeMedia.id}
+                  videoMounted={
+                    reviewVideoMounted &&
+                    (horizontalVideoResidency.mountedIds.has(item.id) || item.id === activeMedia.id)
+                  }
                   reviewId={reviewId}
                   sourceSurface={sourceSurface}
+                  onImageDimensionsChange={onImageDimensionsChange}
                 />
               </View>
             </Pressable>
@@ -1381,26 +1851,40 @@ function ReviewMediaSurface({
   muted,
   playing,
   active = true,
+  consumptionEnabled = active,
+  videoMounted = active,
   reviewId,
-  sourceSurface
+  sourceSurface,
+  onImageDimensionsChange
 }: {
   media: ReviewMediaItem;
   muted: boolean;
   playing: boolean;
   active?: boolean;
+  consumptionEnabled?: boolean;
+  videoMounted?: boolean;
   reviewId: string;
   sourceSurface: string;
+  onImageDimensionsChange: (
+    reviewId: string,
+    mediaId: string,
+    width: number,
+    height: number
+  ) => void;
 }) {
+  const shouldMountVideo = useRetainedVideoMount(media.mediaType === "video" && videoMounted);
+
   if (media.mediaType === "video") {
-    if (!active) {
-      return <ReviewVideoPreviewSurface media={media} />;
+    if (!shouldMountVideo) {
+      return <ReviewVideoPreviewSurface />;
     }
 
     return (
       <ReviewVideoSurface
         media={media}
         muted={muted}
-        playing={playing}
+        playing={active && playing}
+        consumptionEnabled={consumptionEnabled}
         reviewId={reviewId}
         sourceSurface={sourceSurface}
       />
@@ -1411,58 +1895,64 @@ function ReviewMediaSurface({
     <ExpoImage
       source={{ uri: media.url }}
       style={StyleSheet.absoluteFill}
-      contentFit="contain"
+      contentFit="cover"
       cachePolicy="memory-disk"
       recyclingKey={media.id}
+      onLoad={({ source: loadedSource }) =>
+        onImageDimensionsChange(reviewId, media.id, loadedSource.width, loadedSource.height)
+      }
     />
   );
 }
 
-function ReviewVideoPreviewSurface({ media }: { media: ReviewMediaItem }) {
-  const posterUrl = getVideoBackdropUrl(media);
+function useRetainedVideoMount(requestedMounted: boolean) {
+  const [retainedMounted, setRetainedMounted] = useState(requestedMounted);
 
-  return (
-    <View style={[StyleSheet.absoluteFill, styles.videoDisplayFrame]}>
-      {posterUrl ? (
-        <ExpoImage
-          source={{ uri: posterUrl }}
-          style={StyleSheet.absoluteFill}
-          contentFit="cover"
-          cachePolicy="memory-disk"
-          recyclingKey={`review-video-poster-${media.id}`}
-        />
-      ) : (
-        <View style={styles.videoPreviewPlaceholder}>
-          <Play size={22} color="white" fill="white" />
-        </View>
-      )}
-    </View>
-  );
+  useEffect(() => {
+    if (requestedMounted) {
+      setRetainedMounted(true);
+      return;
+    }
+    if (!retainedMounted) return;
+
+    const releaseTimer = setTimeout(
+      () => setRetainedMounted(false),
+      DETAIL_VIDEO_EXIT_FRAME_RETENTION_MS
+    );
+    return () => clearTimeout(releaseTimer);
+  }, [requestedMounted, retainedMounted]);
+
+  return requestedMounted || retainedMounted;
+}
+
+function ReviewVideoPreviewSurface() {
+  return <View style={[StyleSheet.absoluteFill, styles.videoPreviewPlaceholder]} />;
 }
 
 function ReviewVideoSurface({
   media,
   muted,
   playing,
+  consumptionEnabled,
   reviewId,
   sourceSurface
 }: {
   media: ReviewMediaItem;
   muted: boolean;
   playing: boolean;
+  consumptionEnabled: boolean;
   reviewId: string;
   sourceSurface: string;
 }) {
   const emittedStages = useRef(new Set<ConsumptionStage>());
+  const engagedWatchedSecondsRef = useRef(0);
+  const previousPlayerTimeRef = useRef<number | null>(null);
   const [failedSourceUri, setFailedSourceUri] = useState<string | null>(null);
-  const [firstFrameUri, setFirstFrameUri] = useState<string | null>(null);
-  const [posterFailed, setPosterFailed] = useState(false);
-  const posterUrl = getVideoBackdropUrl(media);
   const source = useMemo(
     () => ({ uri: media.url, contentType: "progressive" as const, useCaching: true }),
     [media.url]
   );
-  const player = useVideoPlayer(null, (nextPlayer) => {
+  const player = useVideoPlayer(source, (nextPlayer) => {
     nextPlayer.loop = true;
     nextPlayer.muted = muted;
     nextPlayer.timeUpdateEventInterval = 0.5;
@@ -1472,22 +1962,15 @@ function ReviewVideoSurface({
   const loadFailed = status === "error" || failedSourceUri === media.url;
 
   useEffect(() => {
-    let cancelled = false;
     setFailedSourceUri(null);
-    setFirstFrameUri(null);
-    setPosterFailed(false);
-
-    void player.replaceAsync(source).catch(() => {
-      if (!cancelled) setFailedSourceUri(media.url);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [media.url, player, source]);
+    emittedStages.current.clear();
+    engagedWatchedSecondsRef.current = 0;
+    previousPlayerTimeRef.current = null;
+  }, [media.url]);
 
   const emitStage = useCallback(
     (stage: ConsumptionStage, watchedSeconds: number) => {
+      if (!consumptionEnabled) return;
       if (emittedStages.current.has(stage)) return;
       emittedStages.current.add(stage);
       const durationSeconds = Math.max(0, player.duration);
@@ -1519,20 +2002,36 @@ function ReviewVideoSurface({
         })
       );
     },
-    [media.id, player, reviewId, sourceSurface]
+    [consumptionEnabled, media.id, player, reviewId, sourceSurface]
   );
 
   useEventListener(player, "timeUpdate", ({ currentTime }) => {
+    const previousTime = previousPlayerTimeRef.current;
+    previousPlayerTimeRef.current = currentTime;
+    if (!consumptionEnabled || !playing || previousTime === null) return;
+
     const nextDuration = Math.max(0, player.duration);
-    const progress = nextDuration > 0 ? currentTime / nextDuration : 0;
-    if (currentTime >= 2) emitStage("light", currentTime);
-    if (currentTime >= 3 || progress >= 0.25) emitStage("qualified", currentTime);
-    if (progress >= 0.5) emitStage("deep", currentTime);
-    if (progress >= 0.9) emitStage("complete", currentTime);
+    const rawDelta =
+      currentTime >= previousTime
+        ? currentTime - previousTime
+        : nextDuration > 0
+          ? Math.max(0, nextDuration - previousTime) + Math.max(0, currentTime)
+          : 0;
+    engagedWatchedSecondsRef.current += Math.min(1, Math.max(0, rawDelta));
+    const watchedSeconds = engagedWatchedSecondsRef.current;
+    const progress = nextDuration > 0 ? watchedSeconds / nextDuration : 0;
+    if (watchedSeconds >= 2) emitStage("light", watchedSeconds);
+    if (watchedSeconds >= 3 || progress >= 0.25) emitStage("qualified", watchedSeconds);
+    if (progress >= 0.5) emitStage("deep", watchedSeconds);
+    if (progress >= 0.9) emitStage("complete", watchedSeconds);
   });
 
   useEventListener(player, "playToEnd", () => {
-    emitStage("complete", Math.max(player.currentTime, player.duration));
+    const duration = Math.max(0, player.duration);
+    const watchedSeconds = engagedWatchedSecondsRef.current;
+    if (duration > 0 && watchedSeconds / duration >= 0.9) {
+      emitStage("complete", watchedSeconds);
+    }
   });
 
   useEffect(() => {
@@ -1560,7 +2059,6 @@ function ReviewVideoSurface({
 
   const retryPlayback = useCallback(() => {
     setFailedSourceUri(null);
-    setFirstFrameUri(null);
     void player.replaceAsync(source).catch(() => setFailedSourceUri(media.url));
   }, [media.url, player, source]);
 
@@ -1575,19 +2073,7 @@ function ReviewVideoSurface({
         allowsVideoFrameAnalysis={false}
         surfaceType="textureView"
         useExoShutter={false}
-        onFirstFrameRender={() => setFirstFrameUri(media.url)}
       />
-      {firstFrameUri !== media.url && !posterFailed && posterUrl ? (
-        <ExpoImage
-          pointerEvents="none"
-          source={{ uri: posterUrl }}
-          style={StyleSheet.absoluteFill}
-          contentFit="cover"
-          cachePolicy="memory-disk"
-          recyclingKey={`review-video-loading-poster-${media.id}`}
-          onError={() => setPosterFailed(true)}
-        />
-      ) : null}
       {loadFailed ? (
         <Pressable
           accessibilityRole="button"
@@ -1605,33 +2091,6 @@ function ReviewVideoSurface({
         </Pressable>
       ) : null}
     </View>
-  );
-}
-
-function VideoMuteButton({ muted, onPress }: { muted: boolean; onPress: () => void }) {
-  const theme = useShoplyTheme();
-  const isDark = theme.semantic.mode === "dark";
-  const foreground = isDark ? theme.semantic.color.textInverse : theme.semantic.color.text;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={muted ? "영상 소리 켜기" : "영상 음소거"}
-      hitSlop={10}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.videoMuteButton,
-        {
-          backgroundColor: isDark ? "rgba(5, 5, 7, 0.52)" : theme.semantic.color.surface,
-          borderColor: isDark ? "rgba(255, 255, 255, 0.18)" : theme.semantic.color.border,
-          opacity: pressed ? 0.72 : 1
-        }
-      ]}
-    >
-      {muted ? <VolumeX size={18} color={foreground} /> : <Volume2 size={18} color={foreground} />}
-      <ShoplyText variant="caption" style={{ color: foreground }}>
-        {muted ? "무음" : "소리"}
-      </ShoplyText>
-    </Pressable>
   );
 }
 
@@ -1738,13 +2197,15 @@ function ReviewBodySheetContent({
         >
           <CreatorAvatar review={review} size="lg" />
           <View style={styles.bodySheetCreatorCopy}>
-            {creatorLabel ? (
-              <ShoplyText variant="labelLg" numberOfLines={1}>
-                {creatorLabel}
-              </ShoplyText>
-            ) : (
-              <Skeleton width={112} height={18} radius={999} />
-            )}
+            <View style={styles.bodySheetCreatorNameLine}>
+              {creatorLabel ? (
+                <ShoplyText variant="labelLg" numberOfLines={1} style={styles.bodySheetCreatorName}>
+                  {creatorLabel}
+                </ShoplyText>
+              ) : (
+                <Skeleton width={112} height={18} radius={999} />
+              )}
+            </View>
             <PurchaseVerificationBadge
               status={review.purchaseVerifiedStatus}
               viewerIsAuthor={viewerIsAuthor}
@@ -1934,15 +2395,7 @@ function DetailSkeleton() {
         <Skeleton width="100%" height="100%" radius={0} style={{ backgroundColor: subtle }} />
       </View>
       <View style={styles.detailSkeletonActions}>
-        {Array.from({ length: 4 }, (_, index) => (
-          <Skeleton
-            key={index}
-            width={44}
-            height={44}
-            radius={999}
-            style={{ backgroundColor: strong }}
-          />
-        ))}
+        <Skeleton width={54} height={190} radius={28} style={{ backgroundColor: strong }} />
       </View>
       <View style={styles.detailSkeletonCopy}>
         <Skeleton width="38%" height={16} radius={999} style={{ backgroundColor: strong }} />
@@ -2034,6 +2487,9 @@ function mergeReviewMedia(existingMedia: ReviewMediaItem[], loadedMedia: ReviewM
 }
 
 const styles = StyleSheet.create({
+  viewerContent: {
+    flex: 1
+  },
   page: {
     overflow: "hidden",
     width: screen.width
@@ -2064,7 +2520,8 @@ const styles = StyleSheet.create({
     position: "absolute"
   },
   stickerFrame: {
-    position: "absolute"
+    position: "absolute",
+    zIndex: 2
   },
   videoDisplayFrame: {
     alignItems: "center",
@@ -2131,12 +2588,11 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     width: 48
   },
-  actions: {
-    alignItems: "center",
-    gap: DETAIL_ACTION_BUTTON_GAP,
-    position: "absolute",
-    right: 14,
-    top: DETAIL_ACTION_STACK_TOP
+  actionDivider: {
+    backgroundColor: "rgba(255, 255, 255, 0.22)",
+    height: StyleSheet.hairlineWidth,
+    marginVertical: 2,
+    width: 22
   },
   bottomInfoScrim: {
     bottom: 0,
@@ -2147,7 +2603,7 @@ const styles = StyleSheet.create({
   },
   bottomInfo: {
     bottom: 36,
-    gap: 4,
+    gap: 6,
     left: 16,
     position: "absolute",
     right: 16
@@ -2163,7 +2619,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexShrink: 1,
     gap: 6,
-    maxWidth: "42%",
+    maxWidth: "72%",
     minHeight: 32,
     minWidth: 0,
     paddingRight: 2
@@ -2176,8 +2632,7 @@ const styles = StyleSheet.create({
     textShadowRadius: 2
   },
   productTitle: {
-    flex: 1,
-    minWidth: 0,
+    maxWidth: "84%",
     textShadowColor: "rgba(0, 0, 0, 0.38)",
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 2
@@ -2279,6 +2734,15 @@ const styles = StyleSheet.create({
     gap: 3,
     minWidth: 0
   },
+  bodySheetCreatorName: {
+    flexShrink: 1
+  },
+  bodySheetCreatorNameLine: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 6,
+    minWidth: 0
+  },
   bodySheetMeta: {
     gap: 8
   },
@@ -2310,10 +2774,12 @@ const styles = StyleSheet.create({
   },
   detailSkeletonActions: {
     alignItems: "center",
-    gap: DETAIL_ACTION_BUTTON_GAP,
+    bottom: 0,
+    justifyContent: "center",
     position: "absolute",
-    right: 14,
-    top: DETAIL_ACTION_STACK_TOP
+    right: 12,
+    top: 0,
+    transform: [{ translateY: REVIEW_ACTION_GROUP_VERTICAL_OFFSET }]
   },
   detailSkeletonCopy: {
     bottom: 42,
@@ -2332,17 +2798,19 @@ const styles = StyleSheet.create({
   detailFooterSkeleton: {
     height: screen.height
   },
-  revealHint: {
+  linkRevealHint: {
     alignItems: "center",
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 999,
     flexDirection: "row",
     gap: 6,
     left: 16,
+    minHeight: 44,
     paddingHorizontal: 12,
     paddingVertical: 8,
     position: "absolute",
-    top: 118
+    top: 118,
+    zIndex: 1
   },
   mediaPager: {
     alignItems: "center",
@@ -2381,18 +2849,6 @@ const styles = StyleSheet.create({
   },
   mediaDotActive: {
     width: 16
-  },
-  videoMuteButton: {
-    alignItems: "center",
-    borderRadius: 999,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    gap: 6,
-    minHeight: 38,
-    paddingHorizontal: 12,
-    position: "absolute",
-    right: 14,
-    top: DETAIL_MUTE_BUTTON_TOP
   },
   modalBackdrop: {
     backgroundColor: "rgba(5, 5, 7, 0.48)",

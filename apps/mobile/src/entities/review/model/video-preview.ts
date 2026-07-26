@@ -16,6 +16,7 @@ export const reviewTileVideoPreviewViewabilityConfig: ViewabilityConfig = {
   itemVisiblePercentThreshold: 1,
   minimumViewTime: 0
 };
+export const REVIEW_VIDEO_EXIT_FRAME_RETENTION_MS = 200;
 
 const EMPTY_PREVIEW_IDS: ReadonlySet<string> = new Set<string>();
 const EMPTY_REVIEWS: readonly ReviewSummary[] = [];
@@ -23,6 +24,7 @@ const EMPTY_REVIEWS: readonly ReviewSummary[] = [];
 interface ReviewTileVideoPreviewOptions {
   enabled?: boolean;
   mountEnabled?: boolean;
+  initialMountItemCount?: number;
   preserveVisibleRangeWhenEmpty?: boolean;
   reviews?: readonly ReviewSummary[];
   prewarmItemCount?: number;
@@ -46,6 +48,7 @@ export function reviewHasPlayablePrimaryVideo(review: ReviewSummary) {
 export function useReviewTileVideoPreview({
   enabled = true,
   mountEnabled,
+  initialMountItemCount = 0,
   preserveVisibleRangeWhenEmpty = false,
   reviews = EMPTY_REVIEWS,
   prewarmItemCount = 0
@@ -54,6 +57,7 @@ export function useReviewTileVideoPreview({
     useState<ReadonlySet<string>>(EMPTY_PREVIEW_IDS);
   const [visibleItemRange, setVisibleItemRange] = useState<ReviewItemRange | null>(null);
   const [prewarmDirection, setPrewarmDirectionState] = useState<ReviewPrewarmDirection>("forward");
+  const [initialMountActive, setInitialMountActive] = useState(initialMountItemCount > 0);
   const lastVisibleItemRangeRef = useRef<ReviewItemRange | null>(null);
   const [appIsActive, setAppIsActive] = useState(
     AppState.currentState !== "background" && AppState.currentState !== "inactive"
@@ -68,25 +72,30 @@ export function useReviewTileVideoPreview({
     visibleVideoReviewIds,
     previewMountEnabled
   );
-  const mountedPreviewReviewIds = useMemo(
-    () =>
-      resolveMountedReviewVideoIds(
-        reviews,
-        visibleMountedReviewIds,
-        visibleItemRange,
-        prewarmItemCount,
-        prewarmDirection,
-        previewMountEnabled
-      ),
-    [
-      prewarmItemCount,
-      prewarmDirection,
-      previewMountEnabled,
+  const mountedPreviewReviewIds = useMemo(() => {
+    const mountedReviewIds = resolveMountedReviewVideoIds(
       reviews,
       visibleMountedReviewIds,
-      visibleItemRange
-    ]
-  );
+      visibleItemRange,
+      prewarmItemCount,
+      prewarmDirection,
+      previewMountEnabled
+    );
+    if (!initialMountActive) return mountedReviewIds;
+    return mergeReviewVideoIds(
+      mountedReviewIds,
+      resolveInitialMountedReviewVideoIds(reviews, initialMountItemCount, previewMountEnabled)
+    );
+  }, [
+    initialMountActive,
+    initialMountItemCount,
+    prewarmItemCount,
+    prewarmDirection,
+    previewMountEnabled,
+    reviews,
+    visibleMountedReviewIds,
+    visibleItemRange
+  ]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
@@ -94,6 +103,10 @@ export function useReviewTileVideoPreview({
     });
     return () => subscription.remove();
   }, []);
+
+  useEffect(() => {
+    if (enabled && visibleItemRange) setInitialMountActive(false);
+  }, [enabled, visibleItemRange]);
 
   const updatePrewarmDirection = useCallback((nextDirection: ReviewPrewarmDirection) => {
     setPrewarmDirectionState((current) => (current === nextDirection ? current : nextDirection));
@@ -106,6 +119,7 @@ export function useReviewTileVideoPreview({
       const previousVisibleItemRange = lastVisibleItemRangeRef.current;
       if (nextVisibleItemRange) {
         lastVisibleItemRangeRef.current = nextVisibleItemRange;
+        if (enabled) setInitialMountActive(false);
         if (previousVisibleItemRange) {
           const nextDirection = reviewPrewarmDirection(
             previousVisibleItemRange,
@@ -122,7 +136,7 @@ export function useReviewTileVideoPreview({
         return sameReviewItemRange(current, nextVisibleItemRange) ? current : nextVisibleItemRange;
       });
     },
-    [preserveVisibleRangeWhenEmpty, updatePrewarmDirection]
+    [enabled, preserveVisibleRangeWhenEmpty, updatePrewarmDirection]
   );
 
   const resetViewableItems = useCallback(() => {
@@ -130,7 +144,8 @@ export function useReviewTileVideoPreview({
     setVisibleVideoReviewIds((current) => (current.size ? EMPTY_PREVIEW_IDS : current));
     setVisibleItemRange((current) => (current ? null : current));
     setPrewarmDirectionState((current) => (current === "forward" ? current : "forward"));
-  }, []);
+    setInitialMountActive(initialMountItemCount > 0);
+  }, [initialMountItemCount]);
 
   return {
     activePreviewReviewIds,
@@ -249,6 +264,19 @@ export function resolveMountedReviewVideoIds(
   return mountedReviewIds.size ? mountedReviewIds : EMPTY_PREVIEW_IDS;
 }
 
+export function resolveInitialMountedReviewVideoIds(
+  reviews: readonly ReviewSummary[],
+  initialItemCount: number,
+  enabled: boolean
+) {
+  if (!enabled || initialItemCount <= 0) return EMPTY_PREVIEW_IDS;
+  const reviewIds = reviews
+    .slice(0, Math.max(0, Math.floor(initialItemCount)))
+    .filter(reviewHasPlayablePrimaryVideo)
+    .map((review) => review.id);
+  return reviewIds.length ? new Set(reviewIds) : EMPTY_PREVIEW_IDS;
+}
+
 function reviewPrewarmDirection(
   previous: ReviewItemRange,
   next: ReviewItemRange
@@ -259,6 +287,13 @@ function reviewPrewarmDirection(
 
 export function shouldMountReviewTileVideoPlayer(mounted: boolean, previewFailed: boolean) {
   return mounted && !previewFailed;
+}
+
+export function resolveReviewVideoPlayerResidency(mounted: boolean, retainedMounted: boolean) {
+  return {
+    shouldMount: mounted || retainedMounted,
+    shouldScheduleRelease: !mounted && retainedMounted
+  };
 }
 
 export function reviewVideoSourceUris(preferredUri?: string | null, fallbackUri?: string | null) {
@@ -280,6 +315,12 @@ export function resolveReviewVideoPlaybackCommand(
 
 function sameStringSet(left: ReadonlySet<string>, right: ReadonlySet<string>) {
   return left.size === right.size && [...left].every((value) => right.has(value));
+}
+
+function mergeReviewVideoIds(left: ReadonlySet<string>, right: ReadonlySet<string>) {
+  if (!right.size) return left;
+  if (!left.size) return right;
+  return new Set([...left, ...right]);
 }
 
 function sameReviewItemRange(left: ReviewItemRange | null, right: ReviewItemRange | null) {

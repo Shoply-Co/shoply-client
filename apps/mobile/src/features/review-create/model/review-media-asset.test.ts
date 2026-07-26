@@ -93,4 +93,40 @@ describe("resolveReviewMediaAssetUploadMetadata", () => {
       mimeType: "image/heic"
     });
   });
+
+  it("infers a supported video MIME when a picker reports generic binary data", () => {
+    expect(
+      resolveReviewMediaAssetUploadMetadata(
+        {
+          uri: "content://picker/opaque-video",
+          type: "video",
+          mimeType: "application/octet-stream",
+          fileName: "selected-clip.MOV"
+        },
+        "gallery-5"
+      )
+    ).toEqual({
+      mediaType: "video",
+      fileName: "selected-clip.MOV",
+      mimeType: "video/quicktime"
+    });
+  });
+
+  it("adds a MIME-compatible extension to an extensionless picker filename", () => {
+    expect(
+      resolveReviewMediaAssetUploadMetadata(
+        {
+          uri: "content://picker/opaque-video",
+          type: "video",
+          mimeType: "VIDEO/QUICKTIME; charset=binary",
+          fileName: "selected-clip"
+        },
+        "gallery-6"
+      )
+    ).toEqual({
+      mediaType: "video",
+      fileName: "selected-clip.mov",
+      mimeType: "video/quicktime"
+    });
+  });
 });

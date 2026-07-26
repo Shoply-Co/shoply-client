@@ -15,6 +15,18 @@ export interface MediaFrame {
   top: number;
 }
 
+export interface StickerFrameAnchor {
+  xRatio: number;
+  yRatio: number;
+  widthRatio: number;
+  heightRatio: number;
+}
+
+export interface StickerDisplaySize {
+  width: number;
+  height: number;
+}
+
 export interface StableMediaFrameInput extends MediaDimensions {
   cacheKey?: string;
   id: string;
@@ -23,17 +35,18 @@ export interface StableMediaFrameInput extends MediaDimensions {
 
 export type StableMediaFrameResolver = (media: StableMediaFrameInput) => MediaFrame;
 
-export interface VideoBackdropMedia {
-  url: string;
-  previewUrl?: string | null;
-  thumbnailUrl?: string | null;
-}
-
 export interface MediaDisplayDimensionsInput extends MediaDimensions {
   mediaType: "image" | "video";
 }
 
-const VIDEO_URL_PATTERN = /\.(?:m3u8|m4v|mov|mp4|webm)(?:[?#]|$)|\/video\//i;
+const PORTRAIT_MEDIA_HEIGHT_RATIO = 0.84;
+const SQUARE_MEDIA_HEIGHT_RATIO = 0.78;
+const LANDSCAPE_MEDIA_HEIGHT_RATIO = 0.56;
+const PORTRAIT_ASPECT_RATIO_MAX = 0.9;
+const SQUARE_ASPECT_RATIO_MAX = 1.1;
+const MATERIAL_ASPECT_RATIO_DRIFT = 0.03;
+const STICKER_VIEWPORT_PADDING = 8;
+const STICKER_FRAME_FIT_ITERATIONS = 5;
 
 export function createStableMediaFrameResolver(viewport: MediaViewport): StableMediaFrameResolver {
   const fullBleedVideoFrame = getFullBleedVideoFrame(viewport);
@@ -48,6 +61,8 @@ export function createStableMediaFrameResolver(viewport: MediaViewport): StableM
   >();
 
   return (media) => {
+    // Review video stickers are authored against the full-screen editor canvas,
+    // so media and stickers must keep that same viewport coordinate space here.
     if (media.mediaType === "video") return fullBleedVideoFrame;
 
     const frameKey = media.cacheKey ?? media.id;
@@ -88,31 +103,32 @@ export function getFullBleedVideoFrame(viewport: MediaViewport): MediaFrame {
   };
 }
 
-export function getVideoBackdropUrl(media: VideoBackdropMedia) {
-  if (media.thumbnailUrl && media.thumbnailUrl !== media.url) return media.thumbnailUrl;
-  if (
-    media.previewUrl &&
-    media.previewUrl !== media.url &&
-    !VIDEO_URL_PATTERN.test(media.previewUrl)
-  ) {
-    return media.previewUrl;
-  }
-  return undefined;
-}
-
 export function getMediaDisplayDimensions(
   media: MediaDisplayDimensionsInput,
-  measuredVideoDimensions?: MediaDimensions
+  measuredDimensions?: MediaDimensions
 ): MediaDimensions {
-  if (media.mediaType === "video" && hasValidMediaDimensions(measuredVideoDimensions)) {
-    return {
-      width: Number(measuredVideoDimensions?.width),
-      height: Number(measuredVideoDimensions?.height)
+  const storedIsValid = hasValidMediaDimensions(media);
+  const measuredIsValid = hasValidMediaDimensions(measuredDimensions);
+
+  if (measuredIsValid) {
+    const measured = {
+      width: Number(measuredDimensions?.width),
+      height: Number(measuredDimensions?.height)
     };
+    if (!storedIsValid || hasMaterialAspectRatioDrift(media, measured)) {
+      return measured;
+    }
   }
 
-  if (hasValidMediaDimensions(media)) {
+  if (storedIsValid) {
     return { width: Number(media.width), height: Number(media.height) };
+  }
+
+  if (measuredIsValid) {
+    return {
+      width: Number(measuredDimensions?.width),
+      height: Number(measuredDimensions?.height)
+    };
   }
 
   return { width: undefined, height: undefined };
@@ -133,7 +149,15 @@ export function getImmersiveMediaFrame(
     };
   }
 
-  const scale = Math.min(viewport.width / mediaWidth, viewport.height / mediaHeight);
+  const mediaAspectRatio = mediaWidth / mediaHeight;
+  const preferredHeightRatio =
+    mediaAspectRatio < PORTRAIT_ASPECT_RATIO_MAX
+      ? PORTRAIT_MEDIA_HEIGHT_RATIO
+      : mediaAspectRatio <= SQUARE_ASPECT_RATIO_MAX
+        ? SQUARE_MEDIA_HEIGHT_RATIO
+        : LANDSCAPE_MEDIA_HEIGHT_RATIO;
+  const preferredHeight = viewport.height * preferredHeightRatio;
+  const scale = Math.max(viewport.width / mediaWidth, preferredHeight / mediaHeight);
   const width = mediaWidth * scale;
   const height = mediaHeight * scale;
 
@@ -143,6 +167,171 @@ export function getImmersiveMediaFrame(
     top: (viewport.height - height) / 2,
     width
   };
+}
+
+export function fitMediaFrameToStickerBounds(
+  frame: MediaFrame,
+  viewport: MediaViewport,
+  stickers: readonly StickerFrameAnchor[],
+  viewportPadding = STICKER_VIEWPORT_PADDING
+): MediaFrame {
+  const stickerBounds = normalizedStickerBounds(stickers);
+  if (
+    !stickerBounds ||
+    !hasValidMediaDimensions(frame) ||
+    !hasValidMediaDimensions(viewport)
+  ) {
+    return frame;
+  }
+
+  const horizontalPadding = clampedViewportPadding(viewportPadding, viewport.width);
+  const verticalPadding = clampedViewportPadding(viewportPadding, viewport.height);
+  const availableWidth = viewport.width - horizontalPadding * 2;
+  const availableHeight = viewport.height - verticalPadding * 2;
+  const stickerWidth = frame.width * (stickerBounds.right - stickerBounds.left);
+  const stickerHeight = frame.height * (stickerBounds.bottom - stickerBounds.top);
+  const scale = Math.min(
+    1,
+    availableWidth / Math.max(1, stickerWidth),
+    availableHeight / Math.max(1, stickerHeight)
+  );
+  const width = frame.width * scale;
+  const height = frame.height * scale;
+
+  return {
+    width,
+    height,
+    left: fittedFrameOffset({
+      frameLength: width,
+      viewportLength: viewport.width,
+      minimumRatio: stickerBounds.left,
+      maximumRatio: stickerBounds.right,
+      padding: horizontalPadding
+    }),
+    top: fittedFrameOffset({
+      frameLength: height,
+      viewportLength: viewport.height,
+      minimumRatio: stickerBounds.top,
+      maximumRatio: stickerBounds.bottom,
+      padding: verticalPadding
+    })
+  };
+}
+
+export function fitMediaFrameToRenderedStickerBounds<TSticker extends StickerFrameAnchor>(
+  frame: MediaFrame,
+  viewport: MediaViewport,
+  stickers: readonly TSticker[],
+  getDisplaySize: (sticker: TSticker, frame: MediaFrame) => StickerDisplaySize
+) {
+  let fittedFrame = frame;
+
+  for (let iteration = 0; iteration < STICKER_FRAME_FIT_ITERATIONS; iteration += 1) {
+    const renderedStickerAnchors = stickers.map((sticker) => {
+      const displaySize = getDisplaySize(sticker, fittedFrame);
+
+      return {
+        xRatio: sticker.xRatio,
+        yRatio: sticker.yRatio,
+        widthRatio: displaySize.width / fittedFrame.width,
+        heightRatio: displaySize.height / fittedFrame.height
+      };
+    });
+    const nextFrame = fitMediaFrameToStickerBounds(
+      fittedFrame,
+      viewport,
+      renderedStickerAnchors
+    );
+
+    if (mediaFramesAreEqual(nextFrame, fittedFrame)) return nextFrame;
+    fittedFrame = nextFrame;
+  }
+
+  return fittedFrame;
+}
+
+function mediaFramesAreEqual(left: MediaFrame, right: MediaFrame) {
+  return (
+    Math.abs(left.width - right.width) < 0.0001 &&
+    Math.abs(left.height - right.height) < 0.0001 &&
+    Math.abs(left.left - right.left) < 0.0001 &&
+    Math.abs(left.top - right.top) < 0.0001
+  );
+}
+
+function normalizedStickerBounds(stickers: readonly StickerFrameAnchor[]) {
+  if (!stickers.length) return null;
+
+  return stickers.reduce<{
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+  } | null>((bounds, sticker) => {
+    const width = clampedStickerRatio(sticker.widthRatio);
+    const height = clampedStickerRatio(sticker.heightRatio);
+    const left = stickerOriginRatio(sticker.xRatio, width);
+    const top = stickerOriginRatio(sticker.yRatio, height);
+    const nextBounds = {
+      left,
+      right: left + width,
+      top,
+      bottom: top + height
+    };
+
+    if (!bounds) return nextBounds;
+    return {
+      left: Math.min(bounds.left, nextBounds.left),
+      right: Math.max(bounds.right, nextBounds.right),
+      top: Math.min(bounds.top, nextBounds.top),
+      bottom: Math.max(bounds.bottom, nextBounds.bottom)
+    };
+  }, null);
+}
+
+function fittedFrameOffset({
+  frameLength,
+  viewportLength,
+  minimumRatio,
+  maximumRatio,
+  padding
+}: {
+  frameLength: number;
+  viewportLength: number;
+  minimumRatio: number;
+  maximumRatio: number;
+  padding: number;
+}) {
+  const preferredOffset = (viewportLength - frameLength) / 2;
+  const minimumOffset = padding - minimumRatio * frameLength;
+  const maximumOffset = viewportLength - padding - maximumRatio * frameLength;
+
+  if (minimumOffset > maximumOffset) return (minimumOffset + maximumOffset) / 2;
+  return Math.min(maximumOffset, Math.max(minimumOffset, preferredOffset));
+}
+
+function clampedViewportPadding(padding: number, viewportLength: number) {
+  const safePadding = Number.isFinite(padding) ? Math.max(0, padding) : 0;
+  return Math.min(safePadding, Math.max(0, (viewportLength - 1) / 2));
+}
+
+function stickerOriginRatio(centerRatio: number, sizeRatio: number) {
+  const safeCenterRatio = Number.isFinite(centerRatio) ? centerRatio : 0.5;
+  return Math.min(1 - sizeRatio, Math.max(0, safeCenterRatio - sizeRatio / 2));
+}
+
+function clampedStickerRatio(value: number) {
+  if (!Number.isFinite(value)) return 0.04;
+  return Math.min(1, Math.max(0.04, value));
+}
+
+function hasMaterialAspectRatioDrift(stored: MediaDimensions, measured: MediaDimensions) {
+  const storedAspectRatio = Number(stored.width) / Number(stored.height);
+  const measuredAspectRatio = Number(measured.width) / Number(measured.height);
+  return (
+    Math.abs(storedAspectRatio - measuredAspectRatio) / measuredAspectRatio >
+    MATERIAL_ASPECT_RATIO_DRIFT
+  );
 }
 
 function hasValidMediaDimensions(media?: MediaDimensions) {

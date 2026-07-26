@@ -16,6 +16,7 @@ import {
   attachReviewMedia,
   createDeduplicatedDirectPurchaseOfferResolver,
   createReviewDraft,
+  requestReviewPublish,
   resolveDirectPurchaseOffer
 } from "./create-review-flow";
 
@@ -24,6 +25,8 @@ describe("attachReviewMedia", () => {
     mocks.apiRequest.mockReset();
     mocks.uploadMultipartFile.mockReset();
     mocks.uploadMultipartFile.mockResolvedValue({
+      uploadAssetId: "00000000-0000-4000-8000-000000000901",
+      expiresAt: "2026-07-27T00:00:00.000Z",
       storageKey: "review-media/video/user/review.mp4",
       thumbnailKey: "review-media/video/user/review-thumb.jpg",
       contentType: "video/mp4",
@@ -63,7 +66,8 @@ describe("attachReviewMedia", () => {
           fileName: "review.mov",
           durationMs: 65_000,
           trimStartMs: 12_000,
-          trimDurationMs: 30_000
+          trimDurationMs: 30_000,
+          mutedByDefault: "false"
         }
       })
     );
@@ -71,19 +75,11 @@ describe("attachReviewMedia", () => {
     expect(mocks.apiRequest.mock.calls[0]?.[0]).toBe("/reviews/review-1/media");
     const attachBody = JSON.parse(String(mocks.apiRequest.mock.calls[0]?.[1]?.body));
     expect(attachBody).toMatchObject({
-      mediaType: "video",
-      storageKey: "review-media/video/user/review.mp4",
-      thumbnailKey: "review-media/video/user/review-thumb.jpg",
-      width: 720,
-      height: 1_280,
-      durationMs: 30_000,
-      sortOrder: 2,
-      status: "ready",
-      variantsPayload: {
-        processing: { mode: "transcoded" },
-        playback: { mutedByDefault: false }
-      }
+      uploadAssetId: "00000000-0000-4000-8000-000000000901",
+      sortOrder: 2
     });
+    expect(attachBody).not.toHaveProperty("storageKey");
+    expect(attachBody).not.toHaveProperty("sha256");
   });
 
   it("uses the same multipart path for review images", async () => {
@@ -105,8 +101,10 @@ describe("attachReviewMedia", () => {
     );
   });
 
-  it("falls back to locally measured dimensions when the upload response omits them", async () => {
+  it("does not send locally measured canonical metadata during attachment", async () => {
     mocks.uploadMultipartFile.mockResolvedValue({
+      uploadAssetId: "00000000-0000-4000-8000-000000000902",
+      expiresAt: "2026-07-27T00:00:00.000Z",
       storageKey: "review-media/video/user/review.mp4",
       contentType: "video/mp4",
       sizeBytes: 1_024,
@@ -127,7 +125,30 @@ describe("attachReviewMedia", () => {
     });
 
     const attachBody = JSON.parse(String(mocks.apiRequest.mock.calls[0]?.[1]?.body));
-    expect(attachBody).toMatchObject({ width: 1_920, height: 1_080 });
+    expect(attachBody).toEqual({
+      uploadAssetId: "00000000-0000-4000-8000-000000000902",
+      sortOrder: 0
+    });
+  });
+
+  it("does not attach malformed upload metadata to a review", async () => {
+    mocks.uploadMultipartFile.mockResolvedValue({
+      contentType: "image/jpeg",
+      sizeBytes: 1_024,
+      originalSizeBytes: 1_024,
+      sha256: "processed",
+      originalSha256: "original"
+    });
+
+    await expect(
+      attachReviewMedia("review-4", {
+        uri: "file:///tmp/review.jpg",
+        mediaType: "image",
+        fileName: "review.jpg",
+        mimeType: "image/jpeg"
+      })
+    ).rejects.toThrow("미디어 업로드 정보를 확인하지 못했어요");
+    expect(mocks.apiRequest).not.toHaveBeenCalled();
   });
 });
 
@@ -204,6 +225,8 @@ describe("review purchase link requests", () => {
     yRatio: 0.3,
     widthRatio: 0.25,
     heightRatio: 0.08,
+    editorInitialWidthRatio: 0.25,
+    editorInitialHeightRatio: 0.08,
     visualVariant: "pill" as const,
     assetUrl: null,
     merchantSiteId: "merchant-1",
@@ -299,6 +322,8 @@ describe("review purchase link requests", () => {
       heightRatio: 0.08
     });
     expect(body).not.toHaveProperty("assetUrl");
+    expect(body).not.toHaveProperty("editorInitialWidthRatio");
+    expect(body).not.toHaveProperty("editorInitialHeightRatio");
     expect(body).not.toHaveProperty("merchantName");
   });
 });
@@ -348,6 +373,21 @@ describe("attachPurchaseProof", () => {
       submittedProductName: "러닝화",
       submittedPurchaseAmount: 120_000,
       submittedCurrency: "KRW"
+    });
+  });
+});
+
+describe("requestReviewPublish", () => {
+  it("uses the publish-request mutation after content attachments complete", async () => {
+    mocks.apiRequest.mockReset();
+    mocks.apiRequest.mockResolvedValue({ id: "review-1", status: "pending_review" });
+
+    await expect(requestReviewPublish("review-1")).resolves.toMatchObject({
+      id: "review-1",
+      status: "pending_review"
+    });
+    expect(mocks.apiRequest).toHaveBeenCalledWith("/reviews/review-1/publish-requests", {
+      method: "POST"
     });
   });
 });

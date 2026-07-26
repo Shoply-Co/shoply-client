@@ -1,5 +1,4 @@
 import * as Haptics from "expo-haptics";
-import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
 import { apiRequest } from "@/shared/api/client";
 import type { ReviewLinkSticker } from "@/entities/review";
@@ -177,19 +176,15 @@ async function openResolvedDestination(linkId: string, url: string) {
 
   try {
     const result = await WebBrowser.openBrowserAsync(url, {
-      dismissButtonStyle: "close",
-      presentationStyle: WebBrowser.WebBrowserPresentationStyle.PAGE_SHEET
+      createTask: false,
+      dismissButtonStyle: "done",
+      enableBarCollapsing: false,
+      presentationStyle: WebBrowser.WebBrowserPresentationStyle.FULL_SCREEN,
+      showTitle: false
     });
-    if (result.type !== WebBrowser.WebBrowserResultType.LOCKED) return true;
+    return result.type !== WebBrowser.WebBrowserResultType.LOCKED;
   } catch {
-    // Fall back to the operating-system URL handler below.
-  }
-
-  try {
-    if (!(await Linking.canOpenURL(url))) return false;
-    await Linking.openURL(url);
-    return true;
-  } catch {
+    // Keep the user in Shoply instead of unexpectedly handing the link to an external app.
     return false;
   }
 }

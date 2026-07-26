@@ -11,6 +11,7 @@ export interface MultipartFileInput {
   file?: Blob | null;
   fileName: string;
   mimeType?: string | null;
+  maxBytes?: number;
 }
 
 export interface MultipartUploadInput extends MultipartFileInput {
@@ -34,7 +35,7 @@ export async function uploadMultipartFile<T>(path: string, input: MultipartUploa
     });
   }
 
-  const file = readableNativeFile(input.uri);
+  const file = readableNativeFile(input.uri, input.maxBytes);
   return uploadNativeMultipart<T>(file, path, input);
 }
 
@@ -83,8 +84,11 @@ export async function appendMultipartFile(
 ) {
   if (Platform.OS === "web") {
     const blob = input.file ?? (await readWebBlob(input.uri));
+    ensureFileWithinLimit(blob.size, input.maxBytes);
     const typedBlob =
-      blob.type || !input.mimeType ? blob : blob.slice(0, blob.size, input.mimeType);
+      input.mimeType && normalizeMimeType(blob.type) !== normalizeMimeType(input.mimeType)
+        ? blob.slice(0, blob.size, input.mimeType)
+        : blob;
     const append = formData.append as unknown as (
       name: string,
       value: Blob,
@@ -94,19 +98,26 @@ export async function appendMultipartFile(
     return;
   }
 
-  const file = readableNativeFile(input.uri);
+  const file = readableNativeFile(input.uri, input.maxBytes);
 
   // Expo 57's fetch serializes Blob-compatible File instances. The old
   // React Native `{ uri, name, type }` object is rejected before a request is sent.
   formData.append(fieldName, file as unknown as Blob);
 }
 
-function readableNativeFile(uri: string) {
+function readableNativeFile(uri: string, maxBytes?: number) {
   const file = new ExpoFile(uri);
   if (!file.exists || file.size <= 0) {
     throw new Error("선택한 파일을 읽지 못했어요. 파일을 다시 선택해주세요.");
   }
+  ensureFileWithinLimit(file.size, maxBytes);
   return file;
+}
+
+function ensureFileWithinLimit(size: number, maxBytes?: number) {
+  if (!maxBytes || size <= maxBytes) return;
+  const maxMegabytes = Math.max(1, Math.floor(maxBytes / 1024 / 1024));
+  throw new Error(`파일 용량이 너무 커요. ${maxMegabytes}MB 이하 파일을 선택해주세요.`);
 }
 
 function appendMultipartFields(formData: FormData, fields: MultipartUploadInput["fields"]) {
@@ -152,4 +163,8 @@ async function readWebBlob(uri: string) {
   } catch {
     throw new Error("선택한 파일을 읽지 못했어요. 파일을 다시 선택해주세요.");
   }
+}
+
+function normalizeMimeType(value?: string | null) {
+  return value?.split(";", 1)[0]?.trim().toLowerCase() || null;
 }

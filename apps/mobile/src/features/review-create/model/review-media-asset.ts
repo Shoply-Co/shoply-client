@@ -14,12 +14,21 @@ export interface ReviewMediaAssetUploadMetadata {
 
 const VIDEO_EXTENSIONS = new Set(["3g2", "3gp", "m4v", "mov", "mp4", "webm"]);
 const IMAGE_EXTENSIONS = new Set(["gif", "heic", "heif", "jpeg", "jpg", "png", "webp"]);
+const GENERIC_BINARY_MIME_TYPES = new Set([
+  "application/octet-stream",
+  "binary/octet-stream",
+  "application/x-empty"
+]);
 
 export function resolveReviewMediaAssetUploadMetadata(
   asset: ReviewMediaAssetMetadataInput,
   fallbackBaseName: string
 ): ReviewMediaAssetUploadMetadata {
-  const normalizedMimeType = asset.mimeType?.trim().toLowerCase() || null;
+  const declaredMimeType = normalizeMimeType(asset.mimeType);
+  const normalizedMimeType =
+    declaredMimeType && !GENERIC_BINARY_MIME_TYPES.has(declaredMimeType)
+      ? declaredMimeType
+      : null;
   const extension = fileExtension(asset.fileName) ?? fileExtension(asset.uri);
   const mediaType = resolveMediaType(asset, normalizedMimeType, extension);
   const mimeType = normalizedMimeType ?? inferMimeType(mediaType, extension);
@@ -27,7 +36,7 @@ export function resolveReviewMediaAssetUploadMetadata(
 
   return {
     mediaType,
-    fileName: asset.fileName?.trim() || `${fallbackBaseName}.${fallbackExtension}`,
+    fileName: resolveUploadFileName(asset.fileName, fallbackBaseName, fallbackExtension),
     mimeType
   };
 }
@@ -69,11 +78,16 @@ function extensionForMimeType(mimeType: string, mediaType: "image" | "video") {
   const extension = {
     "image/gif": "gif",
     "image/heic": "heic",
+    "image/heic-sequence": "heic",
     "image/heif": "heif",
+    "image/heif-sequence": "heif",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
     "image/png": "png",
     "image/webp": "webp",
     "video/3gpp": "3gp",
     "video/3gpp2": "3g2",
+    "video/mp4": "mp4",
     "video/quicktime": "mov",
     "video/webm": "webm",
     "video/x-m4v": "m4v"
@@ -86,4 +100,26 @@ function fileExtension(value?: string | null) {
   const withoutQuery = value.split(/[?#]/, 1)[0] ?? value;
   const match = withoutQuery.toLowerCase().match(/\.([a-z0-9]+)$/);
   return match?.[1] ?? null;
+}
+
+function normalizeMimeType(value?: string | null) {
+  return value?.split(";", 1)[0]?.trim().toLowerCase() || null;
+}
+
+function resolveUploadFileName(
+  value: string | null | undefined,
+  fallbackBaseName: string,
+  extension: string
+) {
+  const selectedName = value?.trim();
+  const nameWithExtension = selectedName
+    ? fileExtension(selectedName)
+      ? selectedName
+      : `${selectedName}.${extension}`
+    : `${fallbackBaseName}.${extension}`;
+
+  if (nameWithExtension.length <= 255) return nameWithExtension;
+
+  const suffix = `.${fileExtension(nameWithExtension) ?? extension}`;
+  return `${nameWithExtension.slice(0, Math.max(1, 255 - suffix.length))}${suffix}`;
 }

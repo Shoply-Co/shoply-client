@@ -1243,6 +1243,10 @@ export interface ReviewUpdateRequest {
 export type ReviewMediaUploadVariantsPayload = { [key: string]: unknown };
 
 export interface ReviewMediaUpload {
+  /** Server-issued, single-use attachment identity. The client must pass this value when attaching media to a review. */
+  uploadAssetId: string;
+  /** Time by which the single-use upload asset must be attached. */
+  expiresAt: string;
   storageKey: string;
   /** @nullable */
   publicUrl?: string | null;
@@ -1272,35 +1276,36 @@ export interface ReviewMediaUpload {
   variantsPayload?: ReviewMediaUploadVariantsPayload;
 }
 
-export type ReviewMediaCreateRequestMediaType = typeof ReviewMediaCreateRequestMediaType[keyof typeof ReviewMediaCreateRequestMediaType];
+export type PurchaseProofMediaUploadVariantsPayload = { [key: string]: unknown };
 
-
-export const ReviewMediaCreateRequestMediaType = {
-  image: 'image',
-  video: 'video',
-} as const;
-
-export type ReviewMediaCreateRequestVariantsPayload = { [key: string]: unknown };
-
-export type ReviewMediaCreateRequestStatus = typeof ReviewMediaCreateRequestStatus[keyof typeof ReviewMediaCreateRequestStatus];
-
-
-export const ReviewMediaCreateRequestStatus = {
-  uploaded: 'uploaded',
-  ready: 'ready',
-  rejected: 'rejected',
-} as const;
+export interface PurchaseProofMediaUpload {
+  storageKey: string;
+  /** @nullable */
+  publicUrl?: string | null;
+  /** @nullable */
+  thumbnailKey?: string | null;
+  /** @nullable */
+  thumbnailUrl?: string | null;
+  contentType: string;
+  /** @minimum 0 */
+  sizeBytes: number;
+  /** @minimum 0 */
+  originalSizeBytes: number;
+  sha256: string;
+  originalSha256: string;
+  /** @nullable */
+  width?: number | null;
+  /** @nullable */
+  height?: number | null;
+  /** @nullable */
+  durationMs?: number | null;
+  variantsPayload?: PurchaseProofMediaUploadVariantsPayload;
+}
 
 export interface ReviewMediaCreateRequest {
-  mediaType: ReviewMediaCreateRequestMediaType;
-  storageKey: string;
-  thumbnailKey?: string;
-  variantsPayload?: ReviewMediaCreateRequestVariantsPayload;
-  width?: number;
-  height?: number;
-  durationMs?: number;
+  /** Single-use identity returned by POST /uploads/review-media. Canonical storage metadata and SHA-256 are resolved by the server. */
+  uploadAssetId: string;
   sortOrder?: number;
-  status?: ReviewMediaCreateRequestStatus;
 }
 
 export interface ReviewMediaEnvelope {
@@ -4426,6 +4431,8 @@ export type UploadReviewMediaBody = {
      * @maximum 30000
      */
   trimDurationMs?: number;
+  /** Playback preference persisted as non-ranking presentation metadata. */
+  mutedByDefault?: boolean;
 };
 
 export type UploadPurchaseProofBodyProofType = typeof UploadPurchaseProofBodyProofType[keyof typeof UploadPurchaseProofBodyProofType];
@@ -6383,6 +6390,9 @@ if(uploadReviewMediaBody.trimStartMs !== undefined) {
 if(uploadReviewMediaBody.trimDurationMs !== undefined) {
  formData.append(`trimDurationMs`, uploadReviewMediaBody.trimDurationMs.toString())
  }
+if(uploadReviewMediaBody.mutedByDefault !== undefined) {
+ formData.append(`mutedByDefault`, uploadReviewMediaBody.mutedByDefault.toString())
+ }
 
   return shoplyFetch<uploadReviewMediaResponse>(getUploadReviewMediaUrl(),
   {
@@ -6396,7 +6406,7 @@ if(uploadReviewMediaBody.trimDurationMs !== undefined) {
 
 
 export type uploadPurchaseProofResponse201 = {
-  data: ReviewMediaUpload
+  data: PurchaseProofMediaUpload
   status: 201
 }
 
