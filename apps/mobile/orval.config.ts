@@ -3,7 +3,7 @@ import { defineConfig } from "orval";
 export default defineConfig({
   shoply: {
     input: {
-      target: "../../../../docs/shoply-mvp1-openapi.yaml"
+      target: "../../openapi/shoply-mvp1-openapi.yaml"
     },
     output: {
       mode: "single",

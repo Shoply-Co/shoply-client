@@ -8,6 +8,10 @@ export type HomeCategoryRailSlotResolutions = Readonly<
   Record<number, HomeCategoryRailSlotResolution>
 >;
 
+export function homeCategoryRailCandidateIdentity(categoryIds: readonly string[]) {
+  return JSON.stringify(categoryIds);
+}
+
 export function homeCategoryRailCandidateStartIndex(
   slotIndex: number,
   resolutions: HomeCategoryRailSlotResolutions,

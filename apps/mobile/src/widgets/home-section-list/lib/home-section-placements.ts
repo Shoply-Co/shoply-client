@@ -27,6 +27,7 @@ export interface HomeReviewRailExclusionScope {
 interface MonthlyCategoryRailOptions {
   categories: CategoryOption[];
   loadedReviews: ReviewSummary[];
+  preferredSubcategoryIds?: readonly string[];
   selectedCategoryId?: string | null;
   serverSection?: HomeSection;
   serverSectionReviews?: ReviewSummary[];
@@ -35,11 +36,15 @@ interface MonthlyCategoryRailOptions {
 export function createMonthlyCategoryRails({
   categories,
   loadedReviews,
+  preferredSubcategoryIds = [],
   selectedCategoryId,
   serverSection,
   serverSectionReviews = []
 }: MonthlyCategoryRailOptions): MonthlyCategoryRail[] {
-  const scopedCategories = monthlyRailCategories(categories, selectedCategoryId);
+  const scopedCategories = sortMonthlyRailCategoriesByPreference(
+    monthlyRailCategories(categories, selectedCategoryId),
+    preferredSubcategoryIds
+  );
   const fallbackCategoryId = serverSection?.context?.categoryId;
   const fallbackCategoryName = serverSection?.context?.categoryName;
   const eligibleCategories =
@@ -219,4 +224,43 @@ function monthlyRailCategories(categories: CategoryOption[], selectedCategoryId?
   return categories.flatMap((category) =>
     category.children?.length ? category.children : [category]
   );
+}
+
+function sortMonthlyRailCategoriesByPreference(
+  categories: CategoryOption[],
+  preferredSubcategoryIds: readonly string[]
+) {
+  const eligibleCategoryIds = new Set(categories.map((category) => category.id));
+  const preferenceRankByCategoryId = new Map<string, number>();
+
+  for (const categoryId of preferredSubcategoryIds) {
+    if (
+      !categoryId.trim() ||
+      !eligibleCategoryIds.has(categoryId) ||
+      preferenceRankByCategoryId.has(categoryId)
+    ) {
+      continue;
+    }
+    preferenceRankByCategoryId.set(categoryId, preferenceRankByCategoryId.size);
+  }
+
+  if (!preferenceRankByCategoryId.size) return categories;
+
+  return categories
+    .map((category, canonicalIndex) => ({
+      canonicalIndex,
+      category,
+      preferenceRank: preferenceRankByCategoryId.get(category.id)
+    }))
+    .sort((left, right) => {
+      if (left.preferenceRank === undefined && right.preferenceRank === undefined) {
+        return left.canonicalIndex - right.canonicalIndex;
+      }
+      if (left.preferenceRank === undefined) return 1;
+      if (right.preferenceRank === undefined) return -1;
+      return (
+        left.preferenceRank - right.preferenceRank || left.canonicalIndex - right.canonicalIndex
+      );
+    })
+    .map(({ category }) => category);
 }

@@ -1,4 +1,4 @@
-import { BlurView } from "expo-blur";
+import { GlassView, isGlassEffectAPIAvailable, isLiquidGlassAvailable } from "expo-glass-effect";
 import { type ReactNode, useEffect, useRef } from "react";
 import { StyleSheet, View } from "react-native";
 import Animated, {
@@ -10,7 +10,6 @@ import Animated, {
   withSpring,
   withTiming
 } from "react-native-reanimated";
-import { useShoplyTheme } from "@shoply/design-system";
 
 interface ReviewActionGroupProps {
   children: ReactNode;
@@ -18,17 +17,25 @@ interface ReviewActionGroupProps {
   onEntranceStart: () => void;
 }
 
-export const REVIEW_ACTION_GROUP_VERTICAL_OFFSET = 16;
+export const REVIEW_ACTION_GROUP_TOP = 112;
+
+function nativeLiquidGlassAvailable() {
+  try {
+    return isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
+  } catch {
+    return false;
+  }
+}
 
 export function ReviewActionGroup({
   children,
   entranceActive,
   onEntranceStart
 }: ReviewActionGroupProps) {
-  const theme = useShoplyTheme();
   const reduceMotion = useReducedMotion();
   const hasAnimatedRef = useRef(false);
   const scale = useSharedValue(1);
+  const useNativeLiquidGlass = nativeLiquidGlassAvailable();
 
   useEffect(() => {
     if (!entranceActive || hasAnimatedRef.current) return;
@@ -59,10 +66,20 @@ export function ReviewActionGroup({
 
   return (
     <View pointerEvents="box-none" style={styles.anchor}>
-      <Animated.View style={[styles.frame, theme.semantic.shadow.subtle, animatedStyle]}>
-        <BlurView intensity={32} tint="systemUltraThinMaterialDark" style={styles.glass}>
-          {children}
-        </BlurView>
+      <Animated.View style={[styles.frame, animatedStyle]}>
+        {useNativeLiquidGlass ? (
+          <GlassView
+            colorScheme="dark"
+            glassEffectStyle="clear"
+            isInteractive
+            style={styles.glass}
+            tintColor="rgba(5, 5, 7, 0.26)"
+          >
+            {children}
+          </GlassView>
+        ) : (
+          <View style={[styles.glass, styles.fallbackGlass]}>{children}</View>
+        )}
       </Animated.View>
     </View>
   );
@@ -70,12 +87,9 @@ export function ReviewActionGroup({
 
 const styles = StyleSheet.create({
   anchor: {
-    bottom: 0,
-    justifyContent: "center",
     position: "absolute",
     right: 12,
-    top: 0,
-    transform: [{ translateY: REVIEW_ACTION_GROUP_VERTICAL_OFFSET }],
+    top: REVIEW_ACTION_GROUP_TOP,
     zIndex: 6
   },
   frame: {
@@ -83,13 +97,15 @@ const styles = StyleSheet.create({
   },
   glass: {
     alignItems: "center",
-    backgroundColor: "rgba(76, 91, 118, 0.24)",
-    borderColor: "rgba(255, 255, 255, 0.34)",
     borderRadius: 28,
-    borderWidth: StyleSheet.hairlineWidth,
     gap: 2,
     overflow: "hidden",
     paddingHorizontal: 4,
     paddingVertical: 5
+  },
+  fallbackGlass: {
+    backgroundColor: "rgba(255, 255, 255, 0.055)",
+    borderColor: "rgba(255, 255, 255, 0.28)",
+    borderWidth: StyleSheet.hairlineWidth
   }
 });

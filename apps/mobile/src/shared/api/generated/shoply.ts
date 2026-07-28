@@ -1090,6 +1090,34 @@ export type ReviewDetail = ReviewSummary & {
   editVersion: number;
 };
 
+export interface SimilarProductReview {
+  reviewId: string;
+  productId: string;
+  /**
+     * Composite ranking score; not a calibrated probability.
+     * @minimum 0
+     * @maximum 1
+     */
+  relevanceScore: number;
+  /**
+     * @minimum 0
+     * @maximum 1
+     */
+  visualSimilarity: number;
+  /**
+     * Gemini visual quality score multiplied by completed-media coverage.
+     * @minimum 0
+     * @maximum 1
+     */
+  qualityScore: number;
+  sharedColors: string[];
+}
+
+export interface SimilarProductReviewsResponse {
+  sourceReviewId: string;
+  items: SimilarProductReview[];
+}
+
 export type ReviewMutationResultPurchaseVerifiedStatus = typeof ReviewMutationResultPurchaseVerifiedStatus[keyof typeof ReviewMutationResultPurchaseVerifiedStatus];
 
 
@@ -1816,6 +1844,8 @@ export const HomeEnvelopeDataSurface = {
 export type HomeEnvelopeData = {
   surface: HomeEnvelopeDataSurface;
   personalized: boolean;
+  /** Category IDs with valid review views, ordered by the authenticated user's exact view count descending. Ties preserve canonical category order. Limited to direct children of categoryId when selected (or that active top-level category itself when it has no active children), otherwise active depth-2 and childless depth-1 categories. Empty for anonymous users, missing, outdated, or withdrawn consent for the current effective personalization policy, and users without matching view history. */
+  preferredSubcategoryIds: string[];
   categories: Category[];
   sections: HomeSection[];
 };
@@ -4480,6 +4510,14 @@ export const GetReviewsSort = {
   link_click_count: 'link_click_count',
 } as const;
 
+export type GetReviewsReviewIdSimilarProductsParams = {
+/**
+ * @minimum 1
+ * @maximum 30
+ */
+limit?: number;
+};
+
 export type GetProfilesUserIdReviewsParams = {
 cursor?: CursorParameter;
 /**
@@ -6663,6 +6701,52 @@ export const deleteReviewsReviewId = async (reviewId: string, options?: RequestI
   {
     ...options,
     method: 'DELETE'
+
+
+  }
+);}
+
+
+
+export type getReviewsReviewIdSimilarProductsResponse200 = {
+  data: SimilarProductReviewsResponse
+  status: 200
+}
+
+export type getReviewsReviewIdSimilarProductsResponseSuccess = (getReviewsReviewIdSimilarProductsResponse200) & {
+  headers: Headers;
+};
+;
+
+export type getReviewsReviewIdSimilarProductsResponse = (getReviewsReviewIdSimilarProductsResponseSuccess)
+
+export const getGetReviewsReviewIdSimilarProductsUrl = (reviewId: string,
+    params?: GetReviewsReviewIdSimilarProductsParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/reviews/${reviewId}/similar-products?${stringifiedParams}` : `/reviews/${reviewId}/similar-products`
+}
+
+/**
+ * Uses isolated Gemini multimodal embeddings within the same root category. relevanceScore is a ranking signal, not a calibrated probability.
+ * @summary Find reviews of visually similar products
+ */
+export const getReviewsReviewIdSimilarProducts = async (reviewId: string,
+    params?: GetReviewsReviewIdSimilarProductsParams, options?: RequestInit): Promise<getReviewsReviewIdSimilarProductsResponse> => {
+
+  return shoplyFetch<getReviewsReviewIdSimilarProductsResponse>(getGetReviewsReviewIdSimilarProductsUrl(reviewId,params),
+  {
+    ...options,
+    method: 'GET'
 
 
   }

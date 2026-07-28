@@ -65,6 +65,7 @@ import {
 } from "./lib/home-section-placements";
 import {
   discardDownstreamHomeCategoryRailReviewIds,
+  homeCategoryRailCandidateIdentity,
   homeCategoryRailCandidateOffset,
   homeCategoryRailCandidateStartIndex,
   homeCategoryRailScheduledSlotCount,
@@ -209,6 +210,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     refreshSeedsByCategory[selectedCategory.id] ?? refreshSeedsByCategory.recommended ?? "stable";
   const {
     data: serverReviews,
+    home,
     isError,
     isFetching,
     isPending,
@@ -220,6 +222,7 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     refetch
   } = useHomeReviews(selectedCategory.serverId, refreshSeed, user?.id);
   const reviews = serverReviews ?? [];
+  const preferredSubcategoryIds = home?.preferredSubcategoryIds;
   const refreshingCurrentCategory =
     pullRefreshing && pullRefreshCategoryIdRef.current === selectedCategory.id;
   const showGridSkeleton = !refreshingCurrentCategory && (isPending || isPlaceholderData);
@@ -322,15 +325,16 @@ export function HomeSectionList({ renderDiscovery }: HomeSectionListProps) {
     return createMonthlyCategoryRails({
       categories: categoryOptions,
       loadedReviews: displayedReviews,
+      preferredSubcategoryIds,
       selectedCategoryId: selectedCategory.serverId,
       serverSection
     });
-  }, [categoryOptions, displayedReviews, selectedCategory.serverId]);
+  }, [categoryOptions, displayedReviews, preferredSubcategoryIds, selectedCategory.serverId]);
   const monthlyCategoryRailCandidateIdentity = useMemo(
     () =>
-      monthlyCategoryRails
-        .map((rail) => rail.section.context?.categoryId ?? "uncategorized")
-        .join("|"),
+      homeCategoryRailCandidateIdentity(
+        monthlyCategoryRails.map((rail) => rail.section.context?.categoryId ?? "uncategorized")
+      ),
     [monthlyCategoryRails]
   );
   const monthlyCategoryRailQueueIdentity = `${selectedCategory.id}|${refreshSeed}|${monthlyCategoryRailCandidateIdentity}`;

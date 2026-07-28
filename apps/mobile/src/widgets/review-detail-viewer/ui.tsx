@@ -89,7 +89,7 @@ import { formatWon } from "@/shared/lib/money";
 import { ProfileAvatarFallback } from "@/shared/ui/profile-avatar-fallback";
 import { AnimatedActionButton } from "./animated-action-button";
 import { OutboundLinkConfirmationSheet } from "./outbound-link-confirmation-sheet";
-import { REVIEW_ACTION_GROUP_VERTICAL_OFFSET, ReviewActionGroup } from "./review-action-group";
+import { REVIEW_ACTION_GROUP_TOP, ReviewActionGroup } from "./review-action-group";
 import {
   createStableMediaFrameResolver,
   fitMediaFrameToRenderedStickerBounds,
@@ -99,9 +99,10 @@ import {
 } from "./media-layout";
 import {
   areLinksRevealedForMedia,
+  getLinkRevealAvailability,
   linkRevealHintLabel,
+  requestLinkRevealForMedia,
   shouldShowLinkRevealHint,
-  toggleLinksForMedia,
   type LinkRevealTarget
 } from "./link-reveal-state";
 import {
@@ -340,6 +341,9 @@ export function ReviewDetailViewer({
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [appIsActive, setAppIsActive] = useState(AppState.currentState === "active");
   const recordedReviewViewIdsRef = useRef(new Set<string>());
+  const pendingReviewViewRequestCountRef = useRef(0);
+  const homePreferenceRefreshPendingRef = useRef(false);
+  const homePreferenceRefreshReadyRef = useRef(false);
   const recentlyViewedBufferRef = useRef(createRecentlyViewedReviewBuffer());
   const viewerIsActive = appIsActive && screenIsFocused;
   const viewerPlaybackActive =
@@ -360,6 +364,21 @@ export function ReviewDetailViewer({
     !loadedReview &&
     data.some((review) => review.id === reviewId && !hasCreatorNickname(review))
   );
+
+  const refreshHomePreferencesAfterViewerClose = useCallback(() => {
+    if (
+      viewerMountedRef.current ||
+      !homePreferenceRefreshReadyRef.current ||
+      pendingReviewViewRequestCountRef.current > 0 ||
+      !homePreferenceRefreshPendingRef.current
+    ) {
+      return;
+    }
+    homePreferenceRefreshPendingRef.current = false;
+    void queryClient.invalidateQueries({
+      queryKey: reviewKeys.home()
+    });
+  }, []);
   const sourceSurface =
     sourceSurfaceOverride ??
     (isMagazineFeed ? "magazine_detail" : (feedContext?.source ?? "review_detail"));
@@ -480,6 +499,7 @@ export function ReviewDetailViewer({
 
   useEffect(() => {
     viewerMountedRef.current = true;
+    homePreferenceRefreshReadyRef.current = false;
     return () => {
       viewerMountedRef.current = false;
       outboundLinkRequestIdRef.current += 1;
@@ -487,9 +507,11 @@ export function ReviewDetailViewer({
       InteractionManager.runAfterInteractions(() => {
         if (viewerMountedRef.current) return;
         recentlyViewedBufferRef.current.flush();
+        homePreferenceRefreshReadyRef.current = true;
+        refreshHomePreferencesAfterViewerClose();
       });
     };
-  }, []);
+  }, [refreshHomePreferencesAfterViewerClose]);
 
   useEffect(
     () =>
@@ -575,9 +597,11 @@ export function ReviewDetailViewer({
     }
     if (!recordedReviewViewIdsRef.current.has(activeReview.id)) {
       recordedReviewViewIdsRef.current.add(activeReview.id);
+      pendingReviewViewRequestCountRef.current += 1;
       void recordReviewView(activeReview.id, sourceSurface)
         .then(() => {
           if (user) {
+            homePreferenceRefreshPendingRef.current = true;
             void queryClient.invalidateQueries({
               queryKey: reviewKeys.activity()
             });
@@ -585,6 +609,13 @@ export function ReviewDetailViewer({
         })
         .catch(() => {
           recordedReviewViewIdsRef.current.delete(activeReview.id);
+        })
+        .finally(() => {
+          pendingReviewViewRequestCountRef.current = Math.max(
+            0,
+            pendingReviewViewRequestCountRef.current - 1
+          );
+          refreshHomePreferencesAfterViewerClose();
         });
     }
     captureActionEventsQuietly([
@@ -609,7 +640,7 @@ export function ReviewDetailViewer({
         visibleMs: DETAIL_VIEWABILITY_CONFIG.minimumViewTime
       })
     );
-  }, [activeReview, sourceSurface, user, viewerIsActive]);
+  }, [activeReview, refreshHomePreferencesAfterViewerClose, sourceSurface, user, viewerIsActive]);
 
   useEffect(() => {
     if (!activeReview || !viewerIsActive) return;
@@ -674,13 +705,24 @@ export function ReviewDetailViewer({
     void refetchFeed();
   };
 
-  const toggleReveal = useCallback(
-    (review: ReviewSummary, mediaId: string) => {
-      const nextTarget = toggleLinksForMedia(linkRevealTargetRef.current, review.id, mediaId);
+  const requestReveal = useCallback(
+    (review: ReviewSummary, mediaId: string, placementsPending = false) => {
+      const currentTarget = linkRevealTargetRef.current;
+      const wasRevealed = areLinksRevealedForMedia(currentTarget, review.id, mediaId);
+      const nextTarget = requestLinkRevealForMedia(
+        currentTarget,
+        review.id,
+        mediaId,
+        placementsPending
+      );
+      if (nextTarget === currentTarget) {
+        triggerSelectionHaptic();
+        return;
+      }
       linkRevealTargetRef.current = nextTarget;
       setLinkRevealTarget(nextTarget);
       triggerSelectionHaptic();
-      if (!nextTarget) return;
+      if (!nextTarget || wasRevealed) return;
 
       captureActionEventsQuietly([
         {
@@ -1151,13 +1193,25 @@ export function ReviewDetailViewer({
             const isSaved = Boolean(activityOverride[item.id]?.saved ?? item.viewerActivity?.saved);
             const viewerIsAuthor = reviewOwnedByUser(item, user?.id);
             const visibleStickers = stickersForMedia(activeMedia?.id);
+            const linkRevealAvailability = getLinkRevealAvailability({
+              hasReviewLinks: item.hasLinks,
+              resolvedStickerCount: item.stickers.length,
+              visibleStickerCount: visibleStickers.length
+            });
+            const linkPlacementsPending = linkRevealAvailability === "pending";
+            const canRevealForMedia = (mediaId: string) =>
+              getLinkRevealAvailability({
+                hasReviewLinks: item.hasLinks,
+                resolvedStickerCount: item.stickers.length,
+                visibleStickerCount: stickersForMedia(mediaId).length
+              }) !== "unavailable";
             const showLinkRevealHint = shouldShowLinkRevealHint({
               hasActiveMedia: Boolean(activeMedia),
               hasReviewLinks: item.hasLinks,
               resolvedStickerCount: item.stickers.length,
               visibleStickerCount: visibleStickers.length
             });
-            const linkHintLabel = linkRevealHintLabel(revealed);
+            const linkHintLabel = linkRevealHintLabel(revealed, linkPlacementsPending);
             const reviewInVideoViewport = verticalVideoResidency.visibleIds.has(item.id);
             const reviewVideoMounted =
               viewerIsActive && verticalVideoResidency.mountedIds.has(item.id);
@@ -1186,9 +1240,11 @@ export function ReviewDetailViewer({
                   sourceSurface={sourceSurface}
                   getMediaFrame={getItemMediaFrame}
                   onImageDimensionsChange={recordImageDimensions}
-                  canReveal={(mediaId) => stickersForMedia(mediaId).length > 0}
+                  canReveal={canRevealForMedia}
                   onReveal={(mediaId) => {
-                    if (stickersForMedia(mediaId).length) toggleReveal(item, mediaId);
+                    if (canRevealForMedia(mediaId)) {
+                      requestReveal(item, mediaId, linkPlacementsPending);
+                    }
                   }}
                   onSelect={(index, action) => setReviewMediaIndex(item.id, index, action)}
                 />
@@ -1212,9 +1268,10 @@ export function ReviewDetailViewer({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={linkHintLabel}
+                    accessibilityState={{ busy: revealed && linkPlacementsPending }}
                     onPress={(event) => {
                       event.stopPropagation();
-                      toggleReveal(item, activeMedia.id);
+                      requestReveal(item, activeMedia.id, linkPlacementsPending);
                     }}
                     style={({ pressed }) => [
                       styles.linkRevealHint,
@@ -2774,12 +2831,9 @@ const styles = StyleSheet.create({
   },
   detailSkeletonActions: {
     alignItems: "center",
-    bottom: 0,
-    justifyContent: "center",
     position: "absolute",
     right: 12,
-    top: 0,
-    transform: [{ translateY: REVIEW_ACTION_GROUP_VERTICAL_OFFSET }]
+    top: REVIEW_ACTION_GROUP_TOP
   },
   detailSkeletonCopy: {
     bottom: 42,

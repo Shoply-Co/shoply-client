@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   areLinksRevealedForMedia,
+  getLinkRevealAvailability,
   linkRevealHintLabel,
+  requestLinkRevealForMedia,
   revealLinksForMedia,
   shouldShowLinkRevealHint,
   toggleLinksForMedia
@@ -35,6 +37,39 @@ describe("review detail link reveal state", () => {
   it("describes the next media tap for hidden and revealed links", () => {
     expect(linkRevealHintLabel(false)).toBe("클릭하면 링크가 보여요");
     expect(linkRevealHintLabel(true)).toBe("한 번 더 클릭하면 링크가 숨겨져요");
+    expect(linkRevealHintLabel(true, true)).toBe("링크 준비 중…");
+  });
+
+  it("keeps a reveal request active while link placements are loading", () => {
+    const firstTap = requestLinkRevealForMedia(null, "review-1", "media-1", true);
+    const repeatedTap = requestLinkRevealForMedia(firstTap, "review-1", "media-1", true);
+
+    expect(areLinksRevealedForMedia(firstTap, "review-1", "media-1")).toBe(true);
+    expect(repeatedTap).toBe(firstTap);
+  });
+
+  it("distinguishes pending placements from media with and without resolved links", () => {
+    expect(
+      getLinkRevealAvailability({
+        hasReviewLinks: true,
+        resolvedStickerCount: 0,
+        visibleStickerCount: 0
+      })
+    ).toBe("pending");
+    expect(
+      getLinkRevealAvailability({
+        hasReviewLinks: true,
+        resolvedStickerCount: 2,
+        visibleStickerCount: 1
+      })
+    ).toBe("available");
+    expect(
+      getLinkRevealAvailability({
+        hasReviewLinks: true,
+        resolvedStickerCount: 2,
+        visibleStickerCount: 0
+      })
+    ).toBe("unavailable");
   });
 
   it("shows the link hint immediately while summary link placements are loading", () => {

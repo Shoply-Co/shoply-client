@@ -3,6 +3,8 @@ export interface LinkRevealTarget {
   mediaId: string;
 }
 
+export type LinkRevealAvailability = "available" | "pending" | "unavailable";
+
 export function revealLinksForMedia(reviewId: string, mediaId: string): LinkRevealTarget {
   return { reviewId, mediaId };
 }
@@ -17,6 +19,18 @@ export function toggleLinksForMedia(
     : revealLinksForMedia(reviewId, mediaId);
 }
 
+export function requestLinkRevealForMedia(
+  target: LinkRevealTarget | null,
+  reviewId: string,
+  mediaId: string,
+  placementsPending: boolean
+) {
+  if (!placementsPending) return toggleLinksForMedia(target, reviewId, mediaId);
+  return areLinksRevealedForMedia(target, reviewId, mediaId)
+    ? target
+    : revealLinksForMedia(reviewId, mediaId);
+}
+
 export function areLinksRevealedForMedia(
   target: LinkRevealTarget | null,
   reviewId: string,
@@ -25,8 +39,23 @@ export function areLinksRevealedForMedia(
   return Boolean(target && mediaId && target.reviewId === reviewId && target.mediaId === mediaId);
 }
 
-export function linkRevealHintLabel(revealed: boolean) {
+export function linkRevealHintLabel(revealed: boolean, placementsPending = false) {
+  if (revealed && placementsPending) return "링크 준비 중…";
   return revealed ? "한 번 더 클릭하면 링크가 숨겨져요" : "클릭하면 링크가 보여요";
+}
+
+export function getLinkRevealAvailability({
+  hasReviewLinks,
+  resolvedStickerCount,
+  visibleStickerCount
+}: {
+  hasReviewLinks: boolean;
+  resolvedStickerCount: number;
+  visibleStickerCount: number;
+}): LinkRevealAvailability {
+  if (visibleStickerCount > 0) return "available";
+  if (hasReviewLinks && resolvedStickerCount === 0) return "pending";
+  return "unavailable";
 }
 
 export function shouldShowLinkRevealHint({
@@ -41,6 +70,11 @@ export function shouldShowLinkRevealHint({
   visibleStickerCount: number;
 }) {
   if (!hasActiveMedia) return false;
-  if (visibleStickerCount > 0) return true;
-  return hasReviewLinks && resolvedStickerCount === 0;
+  return (
+    getLinkRevealAvailability({
+      hasReviewLinks,
+      resolvedStickerCount,
+      visibleStickerCount
+    }) !== "unavailable"
+  );
 }

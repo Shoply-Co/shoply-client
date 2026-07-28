@@ -1,7 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { router } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
-import { Alert, Linking, Pressable, StyleSheet, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Alert, Linking, Pressable, StyleSheet, Switch, View } from "react-native";
 import Animated, { useAnimatedScrollHandler, useSharedValue } from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Button, ShoplyText, Skeleton, useShoplyTheme } from "@shoply/design-system";
@@ -14,11 +14,18 @@ import {
   recordPolicyConsent,
   usePolicyConsentState
 } from "@/entities/policy";
+import { reviewKeys } from "@/entities/review";
 import { queryClient } from "@/shared/api/query-client";
 import { AdaptiveStickyHeader } from "@/shared/ui/adaptive-sticky-header";
 import { TextBackButton } from "@/shared/ui/text-back-button";
 import { PolicyConsentSheet } from "@/widgets/policy-consent-sheet";
 import type { PolicyVersion } from "@/shared/api/generated/shoply";
+import {
+  currentEffectivePolicyId,
+  isAccountPolicyConsentEditable,
+  isActiveCurrentPolicyConsent,
+  updateOptionalPolicyConsent
+} from "./lib/optional-policy-consent";
 
 export function PolicyConsentsPage() {
   const theme = useShoplyTheme();
@@ -26,6 +33,8 @@ export function PolicyConsentsPage() {
   const { data, isFetching, isError, refetch } = usePolicyConsentState(Boolean(user));
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [savingPolicyId, setSavingPolicyId] = useState<string | null>(null);
+  const savingPolicyIdRef = useRef<string | null>(null);
   const [onboardingConsentFlow] = useState(() => !hasRequiredConsents);
 
   const policies = useMemo(
@@ -36,14 +45,19 @@ export function PolicyConsentsPage() {
       }),
     [data?.policies]
   );
+  const currentPersonalizationPolicyId = currentEffectivePolicyId(
+    policies,
+    "personalization_optional"
+  );
 
   useEffect(() => {
     if (!policies.length) return;
     setSelected(() => {
       const next: Record<string, boolean> = {};
       for (const policy of policies) {
-        const consent = getCurrentConsent(policy, data?.consents ?? []);
-        next[policy.id] = Boolean(consent?.consented && !consent.withdrawnAt);
+        next[policy.id] = isActiveCurrentPolicyConsent(
+          getCurrentConsent(policy, data?.consents ?? [])
+        );
       }
       return next;
     });
@@ -63,6 +77,58 @@ export function PolicyConsentsPage() {
       ...current,
       [policyId]: !current[policyId]
     }));
+  };
+
+  const toggleOptionalPolicy = async (policy: PolicyVersion, nextConsented: boolean) => {
+    const previousConsented = Boolean(selected[policy.id]);
+    if (
+      consentMode ||
+      !isAccountPolicyConsentEditable(
+        policy,
+        currentPersonalizationPolicyId,
+        isPolicyRequired(policy)
+      ) ||
+      savingPolicyIdRef.current ||
+      previousConsented === nextConsented
+    ) {
+      return;
+    }
+
+    savingPolicyIdRef.current = policy.id;
+    setSavingPolicyId(policy.id);
+    void Haptics.selectionAsync();
+
+    try {
+      await updateOptionalPolicyConsent({
+        policy,
+        previousConsented,
+        nextConsented,
+        setConsented: (consented) => {
+          setSelected((current) => ({ ...current, [policy.id]: consented }));
+        },
+        recordConsent: recordPolicyConsent,
+        invalidateConsentState: () =>
+          queryClient.invalidateQueries({ queryKey: policyKeys.consentState }),
+        invalidateHomeReviews: () => queryClient.invalidateQueries({ queryKey: reviewKeys.home() }),
+        resetHomeReviews: () => queryClient.resetQueries({ queryKey: reviewKeys.home() })
+      });
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+        () => undefined
+      );
+    } catch (error) {
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(
+        () => undefined
+      );
+      Alert.alert(
+        "동의 설정 저장 실패",
+        error instanceof Error ? error.message : "잠시 후 다시 시도해주세요."
+      );
+    } finally {
+      if (savingPolicyIdRef.current === policy.id) {
+        savingPolicyIdRef.current = null;
+      }
+      setSavingPolicyId((current) => (current === policy.id ? null : current));
+    }
   };
 
   const submit = async () => {
@@ -117,10 +183,16 @@ export function PolicyConsentsPage() {
         {onboardingCompleted ? (
           <AccountPolicyPage
             policies={visiblePolicies}
+            selected={selected}
+            currentPersonalizationPolicyId={currentPersonalizationPolicyId}
+            savingPolicyId={savingPolicyId}
             isFetching={isFetching}
             isError={isError}
             onRetry={() => {
               void refetch();
+            }}
+            onOptionalConsentChange={(policy, consented) => {
+              void toggleOptionalPolicy(policy, consented);
             }}
           />
         ) : (
@@ -149,10 +221,16 @@ export function PolicyConsentsPage() {
   return (
     <AccountPolicyPage
       policies={visiblePolicies}
+      selected={selected}
+      currentPersonalizationPolicyId={currentPersonalizationPolicyId}
+      savingPolicyId={savingPolicyId}
       isFetching={isFetching}
       isError={isError}
       onRetry={() => {
         void refetch();
+      }}
+      onOptionalConsentChange={(policy, consented) => {
+        void toggleOptionalPolicy(policy, consented);
       }}
     />
   );
@@ -183,14 +261,22 @@ function OnboardingConsentBackdrop() {
 
 function AccountPolicyPage({
   policies,
+  selected,
+  currentPersonalizationPolicyId,
+  savingPolicyId,
   isFetching,
   isError,
-  onRetry
+  onRetry,
+  onOptionalConsentChange
 }: {
   policies: PolicyVersion[];
+  selected: Readonly<Record<string, boolean>>;
+  currentPersonalizationPolicyId: string | null;
+  savingPolicyId: string | null;
   isFetching: boolean;
   isError: boolean;
   onRetry: () => void;
+  onOptionalConsentChange: (policy: PolicyVersion, consented: boolean) => void;
 }) {
   const theme = useShoplyTheme();
   const scrollY = useSharedValue(0);
@@ -218,7 +304,7 @@ function AccountPolicyPage({
           </ShoplyText>
           <ShoplyText variant="titleMd">현재 적용 중인 약관</ShoplyText>
           <ShoplyText variant="bodyMd" color="textMuted">
-            동의한 약관의 시행일과 상세 내용을 언제든 확인할 수 있어요.
+            현재 약관 버전의 동의 상태를 확인하고 개인화 추천 선택 동의를 변경할 수 있어요.
           </ShoplyText>
         </View>
 
@@ -226,7 +312,20 @@ function AccountPolicyPage({
           {isFetching && !policies.length ? (
             <PolicyListSkeleton />
           ) : (
-            policies.map((policy) => <AccountPolicyRow key={policy.id} policy={policy} />)
+            policies.map((policy) => (
+              <AccountPolicyRow
+                key={policy.id}
+                policy={policy}
+                consented={Boolean(selected[policy.id])}
+                editable={isAccountPolicyConsentEditable(
+                  policy,
+                  currentPersonalizationPolicyId,
+                  isPolicyRequired(policy)
+                )}
+                saving={savingPolicyId === policy.id}
+                onConsentChange={(consented) => onOptionalConsentChange(policy, consented)}
+              />
+            ))
           )}
         </View>
 
@@ -279,10 +378,23 @@ function StatePanel({
   );
 }
 
-function AccountPolicyRow({ policy }: { policy: PolicyVersion }) {
+function AccountPolicyRow({
+  policy,
+  consented,
+  editable,
+  saving,
+  onConsentChange
+}: {
+  policy: PolicyVersion;
+  consented: boolean;
+  editable: boolean;
+  saving: boolean;
+  onConsentChange: (consented: boolean) => void;
+}) {
   const theme = useShoplyTheme();
   const required = isPolicyRequired(policy);
   const title = policy.title || policyScopeLabel[policy.policyType];
+  const consentStatusLabel = consented ? "동의함" : "동의하지 않음";
 
   return (
     <View style={[styles.accountPolicyRow, { borderBottomColor: theme.semantic.color.border }]}>
@@ -320,6 +432,38 @@ function AccountPolicyRow({ policy }: { policy: PolicyVersion }) {
           </ShoplyText>
         </Pressable>
       </View>
+
+      {editable ? (
+        <View style={styles.accountPolicyControl}>
+          <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
+            {saving ? "저장 중" : consentStatusLabel}
+          </ShoplyText>
+          <Switch
+            accessibilityRole="switch"
+            accessibilityLabel={`${title} 선택 동의`}
+            accessibilityHint="켜면 개인화 추천에 동의하고, 끄면 동의를 철회합니다."
+            accessibilityState={{ checked: consented, disabled: saving, busy: saving }}
+            disabled={saving}
+            onValueChange={onConsentChange}
+            thumbColor="#FFFFFF"
+            trackColor={{
+              false: theme.semantic.color.borderStrong,
+              true: theme.semantic.color.primary
+            }}
+            value={consented}
+          />
+        </View>
+      ) : (
+        <View
+          accessible
+          accessibilityLabel={`${title} 현재 ${consentStatusLabel}`}
+          style={styles.accountPolicyStatus}
+        >
+          <ShoplyText variant="caption" color="textMuted" numberOfLines={1}>
+            {consentStatusLabel}
+          </ShoplyText>
+        </View>
+      )}
     </View>
   );
 }
@@ -371,14 +515,27 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 6
   },
+  accountPolicyControl: {
+    alignItems: "flex-end",
+    gap: 3,
+    justifyContent: "center",
+    minWidth: 72
+  },
   accountPolicyList: {
     gap: 0
   },
   accountPolicyRow: {
+    alignItems: "center",
     borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: "row",
+    gap: 12,
     minHeight: 92,
     paddingVertical: 16
+  },
+  accountPolicyStatus: {
+    alignItems: "flex-end",
+    justifyContent: "center",
+    minWidth: 72
   },
   accountPolicyTitle: {
     flex: 1

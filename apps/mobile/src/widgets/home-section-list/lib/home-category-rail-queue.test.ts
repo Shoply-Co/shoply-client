@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   discardDownstreamHomeCategoryRailReviewIds,
+  homeCategoryRailCandidateIdentity,
   homeCategoryRailCandidateOffset,
   homeCategoryRailCandidateStartIndex,
   homeCategoryRailQueueIsExhausted,
@@ -11,6 +12,12 @@ import {
 } from "./home-category-rail-queue";
 
 describe("home category rail queue", () => {
+  it("changes candidate identity when the category order changes", () => {
+    expect(homeCategoryRailCandidateIdentity(["tops", "bottoms", "skincare"])).not.toBe(
+      homeCategoryRailCandidateIdentity(["bottoms", "tops", "skincare"])
+    );
+  });
+
   it("starts the first slot at the first category", () => {
     expect(homeCategoryRailCandidateStartIndex(0, {}, 5)).toBe(0);
   });

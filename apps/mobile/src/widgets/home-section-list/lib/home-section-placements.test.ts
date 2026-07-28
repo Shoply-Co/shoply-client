@@ -78,10 +78,11 @@ describe("createMonthlyCategoryRails", () => {
     }
   ];
 
-  it("creates a stable slot for every subcategory in category-tree order", () => {
+  it("keeps canonical category-tree order when preferences are empty", () => {
     const rails = createMonthlyCategoryRails({
       categories,
-      loadedReviews: [review("bottom-1", "bottoms")]
+      loadedReviews: [review("bottom-1", "bottoms")],
+      preferredSubcategoryIds: []
     });
 
     expect(rails.map((rail) => rail.section.context?.categoryName)).toEqual([
@@ -92,15 +93,44 @@ describe("createMonthlyCategoryRails", () => {
     expect(rails.map((rail) => rail.section.insertAfterReviewCount)).toEqual([20, 56, 92]);
   });
 
-  it("limits a selected parent category to its own children", () => {
+  it("orders eligible categories by preference and keeps the remaining canonical order", () => {
+    const rails = createMonthlyCategoryRails({
+      categories,
+      loadedReviews: [],
+      preferredSubcategoryIds: ["skincare", "tops"]
+    });
+
+    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual([
+      "skincare",
+      "tops",
+      "bottoms"
+    ]);
+  });
+
+  it("ignores empty, unknown, and duplicate preference ids", () => {
+    const rails = createMonthlyCategoryRails({
+      categories,
+      loadedReviews: [],
+      preferredSubcategoryIds: ["", "unknown", "bottoms", "bottoms", "tops"]
+    });
+
+    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual([
+      "bottoms",
+      "tops",
+      "skincare"
+    ]);
+  });
+
+  it("limits preferences to the selected parent's children", () => {
     const rails = createMonthlyCategoryRails({
       categories,
       selectedCategoryId: "fashion",
-      loadedReviews: [review("top-1", "tops"), review("skin-1", "skincare")]
+      loadedReviews: [review("top-1", "tops"), review("skin-1", "skincare")],
+      preferredSubcategoryIds: ["skincare", "bottoms"]
     });
 
-    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual(["tops", "bottoms"]);
-    expect(rails.map((rail) => rail.reviews.map((item) => item.id))).toEqual([["top-1"], []]);
+    expect(rails.map((rail) => rail.section.context?.categoryId)).toEqual(["bottoms", "tops"]);
+    expect(rails.map((rail) => rail.reviews.map((item) => item.id))).toEqual([[], ["top-1"]]);
   });
 
   it("collects available reviews without changing stable category-tree order", () => {
@@ -129,19 +159,21 @@ describe("createMonthlyCategoryRails", () => {
   it("keeps every slot stable as more feed reviews load", () => {
     const initialRails = createMonthlyCategoryRails({
       categories,
-      loadedReviews: [review("bottom-1", "bottoms")]
+      loadedReviews: [review("bottom-1", "bottoms")],
+      preferredSubcategoryIds: ["bottoms"]
     });
     const nextRails = createMonthlyCategoryRails({
       categories,
-      loadedReviews: [review("bottom-1", "bottoms"), review("top-1", "tops")]
+      loadedReviews: [review("bottom-1", "bottoms"), review("top-1", "tops")],
+      preferredSubcategoryIds: ["bottoms"]
     });
 
     const slots = (rails: typeof initialRails) =>
       rails.map((rail) => [rail.section.context?.categoryId, rail.section.insertAfterReviewCount]);
 
     expect(slots(initialRails)).toEqual([
-      ["tops", 20],
-      ["bottoms", 56],
+      ["bottoms", 20],
+      ["tops", 56],
       ["skincare", 92]
     ]);
     expect(slots(nextRails)).toEqual(slots(initialRails));
